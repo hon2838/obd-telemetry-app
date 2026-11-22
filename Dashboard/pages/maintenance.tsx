@@ -6,6 +6,7 @@ import EmptyState from '../components/EmptyState';
 import { apiFetch } from '../api';
 import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { useVehicle } from '../context/VehicleContext';
+import { formatMaintenanceDueTime, formatMaintenanceMileage, getUpcomingMaintenanceLabels, MaintenanceStatus } from '../utils/maintenance';
 import {
   Wrench, CheckCircle, AlertTriangle, AlertOctagon, PlusCircle, Trash2, ArrowLeft, Clock, FileText, Gauge, Calendar, Car
 } from 'lucide-react';
@@ -19,19 +20,13 @@ interface MaintenanceItem {
   lastServiceOdo: number | null;
   lastServiceDate: number | null;
   notes: string;
-  currentOdometer: number;
+  currentOdometer: number | null;
   kmSinceService: number | null;
   daysSinceService: number | null;
   kmUntilDue: number | null;
   daysUntilDue: number | null;
-  status: 'ok' | 'due_soon' | 'overdue';
-}
-
-interface MaintenanceStatus {
-  okCount: number;
-  dueSoonCount: number;
-  overdueCount: number;
-  nextUpcoming?: { name: string; kmRemaining: number | null; daysRemaining: number | null } | null;
+  timeUntilDueMs?: number | null;
+  status: 'ok' | 'due_soon' | 'overdue' | 'unknown';
 }
 
 const PRESETS = [
@@ -267,11 +262,11 @@ export default function Maintenance() {
 
   const getProgressPercentage = (item: MaintenanceItem) => {
     let kmPercent = 0;
-    if (item.intervalKm && item.kmSinceService) {
+    if (item.intervalKm && item.kmSinceService !== null && item.kmSinceService > 0) {
       kmPercent = (item.kmSinceService / item.intervalKm) * 100;
     }
     let daysPercent = 0;
-    if (item.intervalDays && item.daysSinceService) {
+    if (item.intervalDays && item.daysSinceService !== null && item.daysSinceService > 0) {
       daysPercent = (item.daysSinceService / item.intervalDays) * 100;
     }
     return Math.min(100, Math.max(kmPercent, daysPercent));
@@ -282,6 +277,16 @@ export default function Maintenance() {
       case 'ok': return 'var(--accent-green)';
       case 'due_soon': return 'var(--accent-amber)';
       case 'overdue': return 'var(--accent-red)';
+      case 'unknown': return 'var(--text-muted)';
+    }
+  };
+
+  const getStatusLabel = (itemStatus: MaintenanceItem['status']) => {
+    switch (itemStatus) {
+      case 'ok': return 'OK';
+      case 'due_soon': return 'Due soon';
+      case 'overdue': return 'Overdue';
+      case 'unknown': return 'Unknown mileage';
     }
   };
 
@@ -342,6 +347,17 @@ export default function Maintenance() {
           </div>
           <div className="metric-summary-subtext">Requires immediate service attention</div>
         </div>
+
+        {(status.unknownCount || 0) > 0 && (
+          <div className="glass-panel-static metric-summary-card">
+            <div className="metric-summary-header">
+              <span className="metric-summary-label">Needs Mileage</span>
+              <Gauge size={16} color="var(--text-muted)" />
+            </div>
+            <div className="metric-summary-value">{dataLoaded ? status.unknownCount : '—'}</div>
+            <div className="metric-summary-subtext">Log odometer to track km interval</div>
+          </div>
+        )}
       </div>
 
       {/* Main Grid: Current Schedules (Prioritized) + Add Schedule Form */}
@@ -352,18 +368,16 @@ export default function Maintenance() {
       }}>
         {/* Left / Primary: Active Schedules List */}
         <section className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }} aria-label="Maintenance schedule list">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <Wrench size={18} color="var(--accent-cyan)" />
               <h2 style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
                 Active Schedules ({items.length})
               </h2>
             </div>
-            {status.nextUpcoming && (
-              <span style={{ fontSize: '0.75rem', color: 'var(--accent-amber)' }}>
-                Next: {status.nextUpcoming.name}
-              </span>
-            )}
+            <div style={{ fontSize: '0.75rem', color: 'var(--accent-amber)' }}>
+              {getUpcomingMaintenanceLabels(status).map(label => <div key={label}>{label}</div>)}
+            </div>
           </div>
 
           {!dataLoaded ? (
@@ -381,6 +395,7 @@ export default function Maintenance() {
               {paginatedItems.map(item => {
                 const pct = getProgressPercentage(item);
                 const color = getProgressColor(item.status);
+                const statusLabel = getStatusLabel(item.status);
                 return (
                   <div
                     key={item.id}
@@ -389,11 +404,23 @@ export default function Maintenance() {
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
                       <div>
-                        <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
-                          {item.name}
-                        </h3>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
+                            {item.name}
+                          </h3>
+                          <span style={{
+                            fontSize: '0.7rem',
+                            fontWeight: 600,
+                            color,
+                            border: `1px solid ${color}`,
+                            borderRadius: '999px',
+                            padding: '0.08rem 0.45rem'
+                          }}>
+                            {statusLabel}
+                          </span>
+                        </div>
                         <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                          Last: {typeof item.lastServiceOdo === 'number' ? `${item.lastServiceOdo.toFixed(1)} km` : '0.0 km'} · {item.lastServiceDate ? new Date(item.lastServiceDate).toLocaleDateString() : 'Never'}
+                          Last: {typeof item.lastServiceOdo === 'number' ? `${item.lastServiceOdo.toFixed(1)} km` : 'Odometer unknown'} · {item.lastServiceDate ? new Date(item.lastServiceDate).toLocaleDateString() : 'Never'}
                         </span>
                       </div>
                       <div style={{ display: 'flex', gap: '0.35rem' }}>
@@ -426,8 +453,14 @@ export default function Maintenance() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                           <Gauge size={13} color="var(--text-muted)" />
                           <span>
-                            {typeof item.kmSinceService === 'number' ? item.kmSinceService.toFixed(0) : '0'} / {typeof item.intervalKm === 'number' ? item.intervalKm.toFixed(0) : '0'} km
-                            {' '}({item.kmUntilDue !== null && item.kmUntilDue <= 0 ? <strong style={{ color: 'var(--accent-red)' }}>Overdue!</strong> : `${typeof item.kmUntilDue === 'number' ? item.kmUntilDue.toFixed(0) : '0'} km left`})
+                            {item.kmSinceService !== null && item.kmUntilDue !== null ? (
+                              <>
+                                {item.kmSinceService.toFixed(0)} / {item.intervalKm.toFixed(0)} km
+                                {' '}({item.kmUntilDue <= 0 ? <strong style={{ color: 'var(--accent-red)' }}>Overdue!</strong> : `${formatMaintenanceMileage(item.kmUntilDue)} left`})
+                              </>
+                            ) : (
+                              <>Mileage unknown (interval {item.intervalKm.toFixed(0)} km — log odometer to track)</>
+                            )}
                           </span>
                         </div>
                       )}
@@ -435,8 +468,18 @@ export default function Maintenance() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                           <Calendar size={13} color="var(--text-muted)" />
                           <span>
-                            {item.daysSinceService} / {item.intervalDays} days
-                            {' '}({item.daysUntilDue !== null && item.daysUntilDue <= 0 ? <strong style={{ color: 'var(--accent-red)' }}>Overdue!</strong> : `${item.daysUntilDue} days left`})
+                            {item.daysSinceService !== null && item.daysUntilDue !== null ? (
+                              <>
+                                {item.daysSinceService} / {item.intervalDays} days
+                                {' '}({(item.timeUntilDueMs ?? item.daysUntilDue) <= 0
+                                  ? <strong style={{ color: 'var(--accent-red)' }}>Overdue!</strong>
+                                  : typeof item.timeUntilDueMs === 'number'
+                                    ? formatMaintenanceDueTime(item.timeUntilDueMs)
+                                    : `${item.daysUntilDue} days left`})
+                              </>
+                            ) : (
+                              <>Date baseline unknown (interval {item.intervalDays} days)</>
+                            )}
                           </span>
                         </div>
                       )}

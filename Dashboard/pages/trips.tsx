@@ -3,6 +3,7 @@ import Head from 'next/head';
 import { apiFetch, isAbortError } from '../api';
 import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { useVehicle } from '../context/VehicleContext';
+import { resolveKnownGpsSpeed } from '../utils/telemetry';
 import TripRouteMap from '../components/TripRouteMap';
 import type { GpsPoint } from '../components/TripRouteMap';
 import Pagination from '../components/Pagination';
@@ -107,7 +108,16 @@ export default function TripsDashboard() {
     longest_duration: []
   });
   const [activeLeaderboardTab, setActiveLeaderboardTab] = useState<'efficiency' | 'distance' | 'speed' | 'duration'>('distance');
-  const [loaded, setLoaded] = useState(false);
+  const [drivesLoading, setDrivesLoading] = useState(true);
+  const [drivesLoaded, setDrivesLoaded] = useState(false);
+  const [drivesError, setDrivesError] = useState('');
+  const [drivesStale, setDrivesStale] = useState(false);
+
+  const [leaderboardLoading, setLeaderboardLoading] = useState(true);
+  const [leaderboardLoaded, setLeaderboardLoaded] = useState(false);
+  const [leaderboardError, setLeaderboardError] = useState('');
+  const [leaderboardStale, setLeaderboardStale] = useState(false);
+
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [searchQuery, setSearchQuery] = useState('');
@@ -122,15 +132,36 @@ export default function TripsDashboard() {
   const [detailSection, setDetailSection] = useState<'summary' | 'route' | 'signals'>('summary');
   const driveAbortRef = useRef<AbortController | null>(null);
 
+  const activeVehicleIdRef = useRef(activeVehicleId);
+  activeVehicleIdRef.current = activeVehicleId;
+  const vehicleGenerationRef = useRef(0);
+  const drivesReqIdRef = useRef(0);
+  const leaderboardReqIdRef = useRef(0);
+
+  const drivesLoadedRef = useRef(false);
+  drivesLoadedRef.current = drivesLoaded;
+  const leaderboardLoadedRef = useRef(false);
+  leaderboardLoadedRef.current = leaderboardLoaded;
+
   // Restore vehicle-change abort, close old detail, clear detail samples, reset page, and clear trip/leaderboard
   useEffect(() => {
+    vehicleGenerationRef.current++;
+    drivesReqIdRef.current++;
+    leaderboardReqIdRef.current++;
     driveAbortRef.current?.abort();
     setSelectedDrive(null);
     setSelectedDrivePoints([]);
     setSelectedDriveRoutePoints([]);
     setDetailLoading(false);
     setDetailError(false);
-    setLoaded(false);
+    setDrivesLoading(true);
+    setDrivesLoaded(false);
+    setDrivesError('');
+    setDrivesStale(false);
+    setLeaderboardLoading(true);
+    setLeaderboardLoaded(false);
+    setLeaderboardError('');
+    setLeaderboardStale(false);
     setPage(1);
     setDrives([]);
     setLeaderboard({ best_efficiency: [], longest_distance: [], highest_speed: [], longest_duration: [] });
@@ -147,6 +178,13 @@ export default function TripsDashboard() {
     driveAbortRef.current?.abort();
     const controller = new AbortController();
     driveAbortRef.current = controller;
+    const reqVehicle = activeVehicleId;
+    const reqGen = vehicleGenerationRef.current;
+    const isCurrentDetail = () =>
+      !controller.signal.aborted &&
+      activeVehicleIdRef.current === reqVehicle &&
+      vehicleGenerationRef.current === reqGen &&
+      driveAbortRef.current === controller;
 
     setSelectedDrive(drive);
     setSelectedDrivePoints([]);
@@ -173,13 +211,13 @@ export default function TripsDashboard() {
 
       if (!res.ok) throw new Error(`Trip telemetry HTTP ${res.status}`);
       const data = await res.json();
-      if (controller.signal.aborted) return;
+      if (!isCurrentDetail()) return;
 
       const records: any[] = Array.isArray(data) ? data : (Array.isArray(data?.records) ? data.records : []);
       const rawPoints = [...records].sort((left, right) => Number(left.timestamp) - Number(right.timestamp));
       const transformed = rawPoints.map((d: any) => ({
         time: new Date(d.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        speed: typeof d.speed === 'number' && Number.isFinite(d.speed) ? d.speed : typeof d.gpsSpeed === 'number' && Number.isFinite(d.gpsSpeed) && typeof d.latitude === 'number' && Math.abs(d.latitude) <= 90 && typeof d.longitude === 'number' && Math.abs(d.longitude) <= 180 && !(d.latitude === 0 && d.longitude === 0) ? d.gpsSpeed : null,
+        speed: typeof d.speed === 'number' && Number.isFinite(d.speed) ? d.speed : resolveKnownGpsSpeed(d),
         rpm: typeof d.rpm === 'number' && Number.isFinite(d.rpm) ? d.rpm : null
       }));
       setSelectedDrivePoints(decimateChartPoints(transformed, MAX_DETAIL_CHART_POINTS));
@@ -188,32 +226,103 @@ export default function TripsDashboard() {
         longitude: point.longitude
       })));
     } catch (err) {
-      if (!isAbortError(err)) {
+      if (isCurrentDetail() && !isAbortError(err)) {
         console.error('Failed to load trip telemetry details:', err);
         setDetailError(true);
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (isCurrentDetail()) {
         setDetailLoading(false);
       }
     }
   };
 
-  // Preserve error propagation and backoff
+  const runScopedFetch = async (options: {
+    path: string;
+    label: string;
+    signal?: AbortSignal;
+    reqIdRef: React.MutableRefObject<number>;
+    loadedRef: React.MutableRefObject<boolean>;
+    setLoading: React.Dispatch<React.SetStateAction<boolean>>;
+    setLoaded: React.Dispatch<React.SetStateAction<boolean>>;
+    setError: React.Dispatch<React.SetStateAction<string>>;
+    setStale: React.Dispatch<React.SetStateAction<boolean>>;
+    onSuccess: (data: any) => void;
+  }) => {
+    const reqVehicle = activeVehicleId;
+    const reqGen = vehicleGenerationRef.current;
+    const reqId = ++options.reqIdRef.current;
+    const isCurrent = () =>
+      !options.signal?.aborted &&
+      activeVehicleIdRef.current === reqVehicle &&
+      vehicleGenerationRef.current === reqGen &&
+      options.reqIdRef.current === reqId;
+
+    if (!options.loadedRef.current) {
+      options.setLoading(true);
+    }
+
+    try {
+      const res = await apiFetch(buildUrl(options.path), { signal: options.signal });
+      if (!res.ok) throw new Error(`${options.label} HTTP ${res.status}`);
+      const data = await res.json();
+      if (!isCurrent()) return;
+      options.onSuccess(data);
+      options.setLoaded(true);
+      options.setError('');
+      options.setStale(false);
+    } catch (err) {
+      if (isCurrent() && !isAbortError(err)) {
+        const message = err instanceof Error ? err.message : `Unable to load ${options.label.toLowerCase()}`;
+        options.setError(message);
+        if (options.loadedRef.current) {
+          options.setStale(true);
+        }
+      }
+      throw err;
+    } finally {
+      if (isCurrent()) {
+        options.setLoading(false);
+      }
+    }
+  };
+
+  const fetchDrives = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/drives',
+    label: 'Drives',
+    signal,
+    reqIdRef: drivesReqIdRef,
+    loadedRef: drivesLoadedRef,
+    setLoading: setDrivesLoading,
+    setLoaded: setDrivesLoaded,
+    setError: setDrivesError,
+    setStale: setDrivesStale,
+    onSuccess: (drivesData) => setDrives(Array.isArray(drivesData) ? drivesData : []),
+  });
+
+  const fetchLeaderboard = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/trips/leaderboard',
+    label: 'Leaderboard',
+    signal,
+    reqIdRef: leaderboardReqIdRef,
+    loadedRef: leaderboardLoadedRef,
+    setLoading: setLeaderboardLoading,
+    setLoaded: setLeaderboardLoaded,
+    setError: setLeaderboardError,
+    setStale: setLeaderboardStale,
+    onSuccess: (lbData) => setLeaderboard(lbData || { best_efficiency: [], longest_distance: [], highest_speed: [], longest_duration: [] }),
+  });
+
+  // Preserve error propagation and backoff while loading panels independently
   const fetchTripsData = async (signal?: AbortSignal) => {
-    const [drivesRes, lbRes] = await Promise.all([
-      apiFetch(buildUrl('/api/drives'), { signal }),
-      apiFetch(buildUrl('/api/trips/leaderboard'), { signal })
+    const results = await Promise.allSettled([
+      fetchDrives(signal),
+      fetchLeaderboard(signal),
     ]);
-
-    if (!drivesRes.ok) throw new Error(`Drives HTTP ${drivesRes.status}`);
-    if (!lbRes.ok) throw new Error(`Leaderboard HTTP ${lbRes.status}`);
-
-    const [drivesData, lbData] = await Promise.all([drivesRes.json(), lbRes.json()]);
-    if (signal?.aborted) return;
-    setDrives(Array.isArray(drivesData) ? drivesData : []);
-    setLeaderboard(lbData || { best_efficiency: [], longest_distance: [], highest_speed: [], longest_duration: [] });
-    setLoaded(true);
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (rejected) {
+      throw rejected.reason;
+    }
   };
 
   // Original 10s poll interval
@@ -336,7 +445,7 @@ export default function TripsDashboard() {
             <span className="metric-summary-label">Total Trips</span>
             <Calendar size={16} color="var(--accent-cyan)" />
           </div>
-          <div className="metric-summary-value">{loaded ? totalTrips : '—'}</div>
+          <div className="metric-summary-value">{drivesLoaded ? totalTrips : '—'}</div>
           <div className="metric-summary-subtext">Segmented drive sessions</div>
         </div>
 
@@ -345,7 +454,7 @@ export default function TripsDashboard() {
             <span className="metric-summary-label">Total Distance</span>
             <Navigation size={16} color="var(--accent-cyan)" />
           </div>
-          <div className="metric-summary-value">{loaded ? formatTripMetric(totalDistance, 2, 'km') : '—'}</div>
+          <div className="metric-summary-value">{drivesLoaded ? formatTripMetric(totalDistance, 2, 'km') : '—'}</div>
           <div className="metric-summary-subtext">Across covered intervals; gaps excluded</div>
         </div>
 
@@ -355,7 +464,7 @@ export default function TripsDashboard() {
             <Fuel size={16} color="var(--accent-green)" />
           </div>
           <div className="metric-summary-value">
-            {loaded ? <>{bestEfficiency > 0 ? bestEfficiency.toFixed(2) : 'N/A'} {bestEfficiency > 0 && <small className="metric-summary-unit">km/L</small>}</> : '—'}
+            {leaderboardLoaded ? <>{bestEfficiency > 0 ? bestEfficiency.toFixed(2) : 'N/A'} {bestEfficiency > 0 && <small className="metric-summary-unit">km/L</small>}</> : '—'}
           </div>
           <div className="metric-summary-subtext">Server-qualified efficiency leaderboard</div>
         </div>
@@ -365,7 +474,7 @@ export default function TripsDashboard() {
             <span className="metric-summary-label">Longest Trip</span>
             <TrendingUp size={16} color="var(--accent-cyan)" />
           </div>
-          <div className="metric-summary-value">{loaded ? formatTripMetric(longestTrip, 2, 'km') : '—'}</div>
+          <div className="metric-summary-value">{drivesLoaded ? formatTripMetric(longestTrip, 2, 'km') : '—'}</div>
           <div className="metric-summary-subtext">Single longest recorded journey</div>
         </div>
       </div>
@@ -379,7 +488,11 @@ export default function TripsDashboard() {
               Journey History
             </h2>
             <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-              ({filteredDrives.length} {filteredDrives.length === 1 ? 'trip' : 'trips'})
+              {drivesLoaded
+                ? `(${filteredDrives.length} ${filteredDrives.length === 1 ? 'trip' : 'trips'})`
+                : drivesLoading
+                ? '(loading…)'
+                : '(unavailable)'}
             </span>
           </div>
 
@@ -437,7 +550,67 @@ export default function TripsDashboard() {
           </div>
         </div>
 
-        {drives.length === 0 ? (
+        {drivesLoaded && drivesStale && drivesError && (
+          <div
+            role="alert"
+            style={{
+              padding: '0.7rem 0.9rem',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--accent-amber-bg)',
+              border: '1px solid var(--accent-amber)',
+              color: 'var(--accent-amber)',
+              fontSize: '0.8rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              flexWrap: 'wrap'
+            }}
+          >
+            <span>Showing last loaded trips (stale): {drivesError}</span>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => { void fetchDrives().catch(() => undefined); }}
+              style={{ padding: '0.28rem 0.6rem', fontSize: '0.76rem' }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {!drivesLoaded && drivesError ? (
+          <div
+            role="alert"
+            style={{
+              padding: '1rem',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--accent-red-bg)',
+              border: '1px solid var(--accent-red)',
+              color: 'var(--accent-red)',
+              fontSize: '0.825rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              flexWrap: 'wrap'
+            }}
+          >
+            <span>Could not load trip sessions: {drivesError}</span>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => { void fetchDrives().catch(() => undefined); }}
+              style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : !drivesLoaded ? (
+          <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            Loading trip sessions…
+          </div>
+        ) : drives.length === 0 ? (
           <EmptyState
             icon={<Route size={32} />}
             title="No trip sessions recorded yet"
@@ -553,7 +726,38 @@ export default function TripsDashboard() {
             </h2>
           </div>
 
-          {chartData.length === 0 ? (
+          {!drivesLoaded && drivesError ? (
+            <div
+              role="alert"
+              style={{
+                padding: '1rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-red-bg)',
+                border: '1px solid var(--accent-red)',
+                color: 'var(--accent-red)',
+                fontSize: '0.825rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span>Could not load trip trend data: {drivesError}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => { void fetchDrives().catch(() => undefined); }}
+                style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          ) : !drivesLoaded ? (
+            <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Loading trend data…
+            </div>
+          ) : chartData.length === 0 ? (
             <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
               No recorded trips to plot yet.
             </div>
@@ -630,8 +834,68 @@ export default function TripsDashboard() {
             </div>
           </div>
 
+          {leaderboardLoaded && leaderboardStale && leaderboardError && (
+            <div
+              role="alert"
+              style={{
+                padding: '0.7rem 0.9rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-amber-bg)',
+                border: '1px solid var(--accent-amber)',
+                color: 'var(--accent-amber)',
+                fontSize: '0.8rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span>Showing last loaded rankings (stale): {leaderboardError}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => { void fetchLeaderboard().catch(() => undefined); }}
+                style={{ padding: '0.28rem 0.6rem', fontSize: '0.76rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-            {getLeaderboardList().length === 0 ? (
+            {!leaderboardLoaded && leaderboardError ? (
+              <div
+                role="alert"
+                style={{
+                  padding: '1rem',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--accent-red-bg)',
+                  border: '1px solid var(--accent-red)',
+                  color: 'var(--accent-red)',
+                  fontSize: '0.825rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.75rem',
+                  flexWrap: 'wrap'
+                }}
+              >
+                <span>Could not load leaderboard: {leaderboardError}</span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => { void fetchLeaderboard().catch(() => undefined); }}
+                  style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !leaderboardLoaded ? (
+              <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                Loading leaderboard…
+              </div>
+            ) : getLeaderboardList().length === 0 ? (
               <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
                 No qualified drives found for this metric.
               </div>

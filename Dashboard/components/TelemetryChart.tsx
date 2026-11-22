@@ -14,6 +14,11 @@ import PageHeader from './PageHeader';
 import DataFreshness, { STALE_THRESHOLD_MS } from './DataFreshness';
 import MetricSummary from './MetricSummary';
 import EmptyState from './EmptyState';
+import {
+  isPlausibleCaptureTimestamp,
+  resolveKnownGpsSpeed,
+  selectCurrentTelemetrySample
+} from '../utils/telemetry';
 
 export interface TelemetryData {
   timestamp: number;
@@ -25,6 +30,7 @@ export interface TelemetryData {
   longitude?: number | null;
   altitude?: number | null;
   gpsSpeed?: number | null;
+  gpsSpeedValid?: boolean | null;
   engineLoad?: number | null;
   throttlePos?: number | null;
   fuelLevel?: number | null;
@@ -222,15 +228,17 @@ const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
 };
 
 export default function TelemetryDashboard() {
-  const { vehicles, activeVehicleId, activeVehicle, selectVehicle, buildUrl } = useVehicle();
+  const { vehicles, activeVehicleId, activeVehicle, isLoading: vehiclesLoading, selectVehicle, buildUrl } = useVehicle();
   const [data, setData] = useState<TelemetryData[]>([]);
+  const [currentPlausible, setCurrentPlausible] = useState<TelemetryData | null>(null);
+  const [changesSupported, setChangesSupported] = useState<boolean | null>(null);
   const [activeChartTab, setActiveChartTab] = useState<'sync' | 'thermal' | 'load'>('sync');
   const [connectionOk, setConnectionOk] = useState(true);
   const [showSecondarySignals, setShowSecondarySignals] = useState(false);
 
   const recordsRef = useRef<globalThis.Map<string, TelemetryData>>(new globalThis.Map());
+  const currentPlausibleRef = useRef<TelemetryData | null>(null);
   const cursorRef = useRef(0);
-  const changesSupportedRef = useRef<boolean | null>(null);
   const generationRef = useRef(0);
   const initializedRef = useRef(false);
   const latestTimestampRef = useRef<number | null>(null);
@@ -252,17 +260,36 @@ export default function TelemetryDashboard() {
 
   const mergeRecords = useCallback((records: TelemetryData[], generation: number) => {
     if (generation !== generationRef.current) return;
+    let plausibleUpdated = false;
     for (const record of records) {
-      recordsRef.current.set(recordKey(record as TelemetryData & { eventId?: string | number; ingestSeq?: number; vehicleId?: string }), withTimeLabel(record));
-    }
-    for (const record of records) {
-      if (latestTimestampRef.current === null || record.timestamp > latestTimestampRef.current) {
-        latestTimestampRef.current = record.timestamp;
+      const labeled = withTimeLabel(record);
+      recordsRef.current.set(recordKey(labeled as TelemetryData & { eventId?: string | number; ingestSeq?: number; vehicleId?: string }), labeled);
+      if (isPlausibleCaptureTimestamp(labeled.timestamp)) {
+        const prev = currentPlausibleRef.current;
+        const nextSeq = Number((labeled as TelemetryData & { ingestSeq?: number }).ingestSeq || 0);
+        const prevSeq = Number((prev as (TelemetryData & { ingestSeq?: number }) | null)?.ingestSeq || 0);
+        if (!prev || labeled.timestamp > prev.timestamp || (labeled.timestamp === prev.timestamp && nextSeq >= prevSeq)) {
+          currentPlausibleRef.current = labeled;
+          latestTimestampRef.current = labeled.timestamp;
+          plausibleUpdated = true;
+        }
       }
     }
-    const bounded = [...recordsRef.current.values()]
-      .sort((a, b) => a.timestamp - b.timestamp)
-      .slice(-2000);
+    if (plausibleUpdated) {
+      setCurrentPlausible(currentPlausibleRef.current);
+    }
+    const allRecords = [...recordsRef.current.values()];
+    const plausible = allRecords
+      .filter(record => isPlausibleCaptureTimestamp(record.timestamp))
+      .sort((a, b) => a.timestamp - b.timestamp);
+    const nonPlausible = allRecords
+      .filter(record => !isPlausibleCaptureTimestamp(record.timestamp))
+      .sort((a, b) => a.timestamp - b.timestamp);
+    const plausibleTail = plausible.slice(-2000);
+    const remainingSlots = Math.max(0, 2000 - plausibleTail.length);
+    const nonPlausibleTail = remainingSlots > 0 ? nonPlausible.slice(-remainingSlots) : [];
+    const bounded = [...plausibleTail, ...nonPlausibleTail]
+      .sort((a, b) => a.timestamp - b.timestamp);
     recordsRef.current = new globalThis.Map(bounded.map(record => [recordKey(record as TelemetryData & { eventId?: string | number; ingestSeq?: number; vehicleId?: string }), record]));
     setData(bounded);
   }, [recordKey, withTimeLabel]);
@@ -274,40 +301,40 @@ export default function TelemetryDashboard() {
     let pages = 0;
     while (hasMore && pages++ < CHANGE_PAGES_PER_POLL) {
       const response = await apiFetch(buildUrl('/api/telemetry/changes', { cursor: nextCursor, limit: CHANGE_PAGE_LIMIT }), { signal });
-      if (response.status === 404 || response.status === 501) {
-        changesSupportedRef.current = false;
-        return null;
-      }
+      if (response.status === 404 || response.status === 501) return null;
       if (!response.ok) throw new Error(`Telemetry changes HTTP ${response.status}`);
-      changesSupportedRef.current = true;
       const result = await response.json() as { records?: TelemetryData[]; nextCursor?: number; hasMore?: boolean };
       records.push(...(Array.isArray(result.records) ? result.records : []));
       const returnedCursor = typeof result.nextCursor === 'number' ? result.nextCursor : nextCursor;
       hasMore = !!result.hasMore && returnedCursor > nextCursor;
       nextCursor = returnedCursor;
     }
-    if (generation === generationRef.current) cursorRef.current = nextCursor;
+    if (!signal.aborted && generation === generationRef.current) cursorRef.current = nextCursor;
     return { records, hasMore };
   }, [buildUrl]);
 
+  const fetchLatest = useCallback(async (signal: AbortSignal) => {
+    const response = await apiFetch(buildUrl('/api/telemetry/latest'), { signal });
+    if (!response.ok) throw new Error(`Telemetry latest HTTP ${response.status}`);
+    return await response.json() as TelemetryData | null;
+  }, [buildUrl]);
+
   useEffect(() => {
-    const generation = ++generationRef.current;
+    generationRef.current++;
     recordsRef.current = new globalThis.Map();
+    currentPlausibleRef.current = null;
     cursorRef.current = 0;
-    changesSupportedRef.current = null;
+    setChangesSupported(null);
     initializedRef.current = false;
     latestTimestampRef.current = null;
+    setCurrentPlausible(null);
     setData([]);
     setConnectionOk(true);
   }, [activeVehicleId]);
 
   const pollTelemetry = useCallback(async (signal: AbortSignal) => {
-    // If All Vehicles is explicitly chosen and multiple vehicles exist, do not poll mixed engine data
-    if (activeVehicleId === 'all' && vehicles.length > 1) {
-      return;
-    }
-
     const generation = generationRef.current;
+    const requestIsCurrent = () => !signal.aborted && generation === generationRef.current;
     try {
       if (!initializedRef.current) {
         const snapshotRes = await apiFetch(buildUrl('/api/telemetry/snapshot', { limit: 2000 }), { signal });
@@ -315,7 +342,7 @@ export default function TelemetryDashboard() {
           const historyRes = await apiFetch(buildUrl('/api/telemetry/history', { limit: 2000 }), { signal });
           if (!historyRes.ok) throw new Error(`Telemetry history HTTP ${historyRes.status}`);
           const history = await historyRes.json();
-          if (generation !== generationRef.current) return;
+          if (!requestIsCurrent()) return;
           const historyRecords: Array<TelemetryData & { ingestSeq?: number }> = Array.isArray(history) ? history : [];
           if (historyRecords.length) mergeRecords(historyRecords, generation);
 
@@ -325,63 +352,76 @@ export default function TelemetryDashboard() {
               maxSeq = r.ingestSeq;
             }
           }
-          if (maxSeq > 0) {
-            cursorRef.current = maxSeq;
-            changesSupportedRef.current = true;
-          } else if (historyRecords.length === 0) {
-            cursorRef.current = 0;
-          } else {
-            changesSupportedRef.current = false;
-            const latestRes = await apiFetch(buildUrl('/api/telemetry/latest'), { signal });
-            if (!latestRes.ok) throw new Error(`Telemetry latest HTTP ${latestRes.status}`);
-            const latestData = await latestRes.json();
+          cursorRef.current = maxSeq;
+          const historySupportsChanges = maxSeq > 0 || historyRecords.length === 0;
+          setChangesSupported(historySupportsChanges);
+          if (!historySupportsChanges) {
+            const latestData = await fetchLatest(signal);
+            if (!requestIsCurrent()) return;
             if (latestData) mergeRecords([latestData], generation);
           }
-          initializedRef.current = true;
         } else {
           if (!snapshotRes.ok) throw new Error(`Telemetry snapshot HTTP ${snapshotRes.status}`);
           const snapshot = await snapshotRes.json() as { records?: TelemetryData[]; snapshotCursor?: number };
-          if (generation !== generationRef.current) return;
+          if (!requestIsCurrent()) return;
           const records = Array.isArray(snapshot.records) ? snapshot.records : [];
           if (records.length) mergeRecords(records, generation);
           cursorRef.current = typeof snapshot.snapshotCursor === 'number' ? snapshot.snapshotCursor : 0;
-          changesSupportedRef.current = true;
-          initializedRef.current = true;
+          setChangesSupported(true);
         }
-      } else if (changesSupportedRef.current !== false) {
-        const changePage = await fetchChanges(cursorRef.current, generation, signal);
+        initializedRef.current = true;
+      } else {
+        const changePage = changesSupported === false ? null : await fetchChanges(cursorRef.current, generation, signal);
+        if (!requestIsCurrent()) return;
         if (changePage === null) {
-          const response = await apiFetch(buildUrl('/api/telemetry/latest'), { signal });
-          if (!response.ok) throw new Error(`Telemetry latest HTTP ${response.status}`);
-          const record = await response.json();
+          setChangesSupported(false);
+          const record = await fetchLatest(signal);
+          if (!requestIsCurrent()) return;
           if (record) mergeRecords([record], generation);
         } else if (changePage.records.length) {
           mergeRecords(changePage.records, generation);
         }
-      } else {
-        const response = await apiFetch(buildUrl('/api/telemetry/latest'), { signal });
-        if (!response.ok) throw new Error(`Telemetry latest HTTP ${response.status}`);
-        const record = await response.json();
-        if (record) mergeRecords([record], generation);
       }
-      if (generation === generationRef.current) setConnectionOk(true);
+      if (requestIsCurrent()) setConnectionOk(true);
     } catch (err) {
-      if (generation === generationRef.current && !isAbortError(err)) {
+      if (requestIsCurrent() && !isAbortError(err)) {
         setConnectionOk(false);
       }
       throw err;
     }
-  }, [activeVehicleId, vehicles.length, buildUrl, fetchChanges, mergeRecords]);
+  }, [buildUrl, changesSupported, fetchChanges, fetchLatest, mergeRecords]);
 
   const pollingInterval = useCallback(() => {
     const timestamp = latestTimestampRef.current;
     return timestamp === null || Date.now() - timestamp > STALE_THRESHOLD_MS ? 15000 : 3000;
   }, []);
 
-  useVisibilityPolling(pollTelemetry, pollingInterval, [activeVehicleId, buildUrl, pollTelemetry, pollingInterval]);
+  const rawLatest = useMemo(() => {
+    const selected = selectCurrentTelemetrySample(data);
+    if (currentPlausible && isPlausibleCaptureTimestamp(currentPlausible.timestamp)) {
+      if (!selected.isPlausible || !selected.sample || currentPlausible.timestamp >= selected.sample.timestamp) {
+        return currentPlausible;
+      }
+    }
+    return selected.isPlausible ? selected.sample : null;
+  }, [data, currentPlausible]);
+  const waitingForValidReading = data.length > 0 && rawLatest === null;
+  // Wait for vehicle selection to resolve, and never poll mixed engine data.
+  const telemetryEnabled = !vehiclesLoading && (activeVehicleId !== 'all' || vehicles.length <= 1);
+  useVisibilityPolling(pollTelemetry, pollingInterval, [activeVehicleId, buildUrl], telemetryEnabled);
 
-  const latestTimestamp = data.length > 0 ? data[data.length - 1].timestamp : null;
-  const rawLatest = data.length > 0 ? data[data.length - 1] : null;
+  // The snapshot can be full of future-dated rows. Recover a plausible sample
+  // independently so a failed latest request cannot interrupt change polling.
+  useVisibilityPolling(async (signal) => {
+    const generation = generationRef.current;
+    if (!initializedRef.current || currentPlausibleRef.current) return;
+    const record = await fetchLatest(signal);
+    if (signal.aborted || generation !== generationRef.current || currentPlausibleRef.current) return;
+    if (!record || !isPlausibleCaptureTimestamp(record.timestamp)) return false;
+    mergeRecords([record], generation);
+  }, 15000, [activeVehicleId, fetchLatest], telemetryEnabled && changesSupported === true && waitingForValidReading);
+
+  const latestTimestamp = rawLatest?.timestamp ?? null;
 
   const latest: TelemetryData = {
     timestamp: rawLatest?.timestamp ?? 0,
@@ -393,6 +433,7 @@ export default function TelemetryDashboard() {
     longitude: rawLatest?.longitude ?? 0,
     altitude: rawLatest?.altitude ?? null,
     gpsSpeed: rawLatest?.gpsSpeed ?? null,
+    gpsSpeedValid: rawLatest?.gpsSpeedValid ?? null,
     engineLoad: rawLatest?.engineLoad ?? null,
     throttlePos: rawLatest?.throttlePos ?? null,
     fuelLevel: rawLatest?.fuelLevel ?? null,
@@ -471,6 +512,7 @@ export default function TelemetryDashboard() {
         timestamp={latestTimestamp}
         receivedAt={latest.receivedAt}
         vehicleName={currentVehicleName}
+        waitingForValidReading={waitingForValidReading}
       />
 
       {/* Safety Warning Banners */}
@@ -525,7 +567,10 @@ export default function TelemetryDashboard() {
           value={typeof latest.speed === 'number' ? Math.round(latest.speed) : 'N/A'}
           unit={typeof latest.speed === 'number' ? 'km/h' : undefined}
           icon={<Navigation size={16} />}
-          subtext={typeof latest.gpsSpeed === 'number' ? `GPS speed: ${Math.round(latest.gpsSpeed)} km/h` : 'GPS speed: N/A'}
+          subtext={(() => {
+            const knownGps = resolveKnownGpsSpeed(latest);
+            return knownGps !== null ? `GPS speed: ${Math.round(knownGps)} km/h` : 'GPS speed: N/A';
+          })()}
         />
 
         {/* Engine Speed (RPM) */}

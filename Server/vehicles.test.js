@@ -359,11 +359,21 @@ describe('Multi-vehicle support', () => {
       });
       const status = await fastify.inject({ method: 'GET', url: '/api/maintenance/status?vehicle=maint-car', headers: AUTH });
       expect(status.statusCode).toBe(200);
-      expect(status.json().okCount).toBe(1);
+      expect(status.json().okCount).toBe(0);
+      expect(status.json().unknownCount).toBe(1);
 
-      const defaultStatus = await fastify.inject({ method: 'GET', url: '/api/maintenance/status', headers: AUTH });
+      const defaultStatus = await fastify.inject({ method: 'GET', url: `/api/maintenance/status?vehicle=${DEFAULT_VEHICLE_ID}`, headers: AUTH });
       // The default vehicle has no maintenance items of its own
       expect(defaultStatus.json().okCount).toBe(0);
+      expect(defaultStatus.json().dueSoonCount).toBe(0);
+      expect(defaultStatus.json().overdueCount).toBe(0);
+      expect(defaultStatus.json().unknownCount).toBe(0);
+
+      // Fleet view includes maint-car with explicit unknown mileage status (never healthy 0 km / overdue from stats-car's 100400)
+      const fleetStatus = await fastify.inject({ method: 'GET', url: '/api/maintenance/status', headers: AUTH });
+      expect(fleetStatus.json().okCount).toBe(0);
+      expect(fleetStatus.json().unknownCount).toBe(1);
+      expect(fleetStatus.json().overdueCount).toBe(0);
     });
   });
 

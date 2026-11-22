@@ -46,7 +46,7 @@ class Migration10To11JvmTest {
         helper.writableDatabase.execSQL("INSERT INTO telemetry_data (eventId,timestamp,latitude,longitude,altitude,gpsSpeed,vehicleId,synced) VALUES ('pending-v10',5678,0,0,0,0,'car',0)")
         helper.close()
         val db = Room.databaseBuilder(context, AppDatabase::class.java, name)
-            .addMigrations(AppDatabase.MIGRATION_10_11).build()
+            .addMigrations(AppDatabase.MIGRATION_10_11, AppDatabase.MIGRATION_11_12).build()
         try {
             val original = db.telemetryDao().getUnsyncedRecordsForVehicle("car").single()
             assertEquals("pending-v10", original.eventId)

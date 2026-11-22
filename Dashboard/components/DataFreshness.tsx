@@ -20,9 +20,10 @@ interface DataFreshnessProps {
   timestamp: number | null;
   receivedAt?: number | null;
   vehicleName?: string;
+  waitingForValidReading?: boolean;
 }
 
-export default function DataFreshness({ connectionOk, timestamp, receivedAt, vehicleName }: DataFreshnessProps) {
+export default function DataFreshness({ connectionOk, timestamp, receivedAt, waitingForValidReading = false }: DataFreshnessProps) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -44,9 +45,16 @@ export default function DataFreshness({ connectionOk, timestamp, receivedAt, veh
 
   if (isOutage) {
     stateTitle = 'Cannot reach server';
-    stateSubtext = 'Showing last loaded readings';
-    stateExplanation = 'The dashboard cannot reach the telemetry API server. The readings shown below are from its last successful response.';
+    stateSubtext = waitingForValidReading ? 'Waiting for a valid reading' : 'Showing last loaded readings';
+    stateExplanation = waitingForValidReading
+      ? 'The dashboard cannot reach the telemetry API server. Recorded samples have invalid timestamps and cannot be shown as current readings.'
+      : 'The dashboard cannot reach the telemetry API server. The readings shown below are from its last successful response.';
     statusTone = 'outage';
+  } else if (waitingForValidReading) {
+    stateTitle = 'Waiting for a valid reading';
+    stateSubtext = 'Recorded samples have invalid capture timestamps.';
+    stateExplanation = 'The dashboard is checking for a valid sample and will update automatically when one is available.';
+    statusTone = 'stale';
   } else if (isFresh) {
     stateTitle = 'Recent sample';
     stateSubtext = `Recorded ${new Date(timestamp!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (${formatAge(age!)})`;

@@ -29,22 +29,31 @@ async function performanceRoutes(fastify, options) {
         .sort((a, b) => a.timestamp - b.timestamp);
     }
 
+    const drivesByVehicle = new Map();
+    for (const drive of drives) {
+      const vid = drive.vehicleId || DEFAULT_VEHICLE_ID;
+      if (!drivesByVehicle.has(vid)) drivesByVehicle.set(vid, []);
+      drivesByVehicle.get(vid).push(drive);
+    }
+    const cursorByVehicle = new Map();
     const runs = [];
-    let dIndex = 0;
     for (const r of sortedRuns) {
       const rVehicle = r.vehicleId || DEFAULT_VEHICLE_ID;
-      while (dIndex < drives.length && drives[dIndex].endTime < r.timestamp) dIndex++;
+      const vehicleDrives = drivesByVehicle.get(rVehicle) || [];
+      let dIndex = cursorByVehicle.get(rVehicle) || 0;
+      while (dIndex < vehicleDrives.length && vehicleDrives[dIndex].endTime < r.timestamp) dIndex++;
+      cursorByVehicle.set(rVehicle, dIndex);
       let drive = null;
-      if (dIndex < drives.length && drives[dIndex].startTime <= r.timestamp && drives[dIndex].endTime >= r.timestamp
-          && drives[dIndex].vehicleId === rVehicle) {
-        drive = drives[dIndex];
+      if (dIndex < vehicleDrives.length && vehicleDrives[dIndex].startTime <= r.timestamp && vehicleDrives[dIndex].endTime >= r.timestamp) {
+        drive = vehicleDrives[dIndex];
       }
+      const maxSpeed = drive?.summary?.maxSpeed;
       runs.push({
         id: `${r.timestamp}-${Math.floor(r.accelTime * 100)}`,
         timestamp: r.timestamp,
         accelTime: r.accelTime,
         driveId: drive ? drive.id : null,
-        maxSpeedReached: drive ? drive.summary.maxSpeed : 100
+        maxSpeedReached: typeof maxSpeed === 'number' && Number.isFinite(maxSpeed) ? maxSpeed : null
       });
     }
     return reply.send(runs.reverse());

@@ -73,7 +73,10 @@ test.describe('Telemetry Workspace Navigation & Shell', () => {
 
 test.describe('Overview Page', () => {
   test('renders period summaries, recent journeys, and latest snapshot', async ({ page }) => {
-    const startTime = Date.now() - 3600000;
+    const now = new Date();
+    now.setHours(12, 0, 0, 0);
+    await page.clock.setFixedTime(now);
+    const startTime = now.getTime() - 3600000;
     const mockDrives = [{
       id: 'drive-ov-1',
       startTime,
@@ -89,7 +92,7 @@ test.describe('Overview Page', () => {
       }
     }];
     const mockLatest = {
-      timestamp: Date.now() - 60000,
+      timestamp: now.getTime() - 60000,
       speed: 52,
       rpm: 1850,
       coolantTemp: 88,
@@ -98,25 +101,36 @@ test.describe('Overview Page', () => {
     };
 
     await page.route('**/api/vehicles', route => route.fulfill({ json: [mockVehicle] }));
-    await page.route('**/api/drives*', route => route.fulfill({ json: mockDrives }));
+    let releaseTrips = () => {};
+    const tripsReady = new Promise<void>(resolve => { releaseTrips = resolve; });
+    await page.route('**/api/drives*', async route => {
+      await tripsReady;
+      await route.fulfill({ json: mockDrives });
+    });
     await page.route('**/api/telemetry/latest*', route => route.fulfill({ json: mockLatest }));
     await page.route('**/api/maintenance/status*', route => route.fulfill({ json: { okCount: 3, dueSoonCount: 0, overdueCount: 0 } }));
     await page.route('**/api/dtc*', route => route.fulfill({ json: [] }));
 
-    await page.goto('/overview');
+    const journeys = page.getByRole('region', { name: 'Recent journeys' });
+    try {
+      await page.goto('/overview');
+      await expect(journeys.getByRole('heading', { name: 'Recent Journeys', exact: true })).toBeVisible();
+      await expect(journeys.getByText('Loading recent journeys…', { exact: true })).toBeVisible();
+    } finally {
+      releaseTrips();
+    }
 
     // Page title
     await expect(page.locator('h1')).toContainText('Overview');
 
     // Summaries
-    await expect(page.getByText('Recorded distance today')).toBeVisible();
+    await expect(page.getByText('Recorded distance today', { exact: true })).toBeVisible();
     await expect(page.getByText('Trips recorded today')).toBeVisible();
     await expect(page.getByText('Last trip economy')).toBeVisible();
 
     // Recent Journeys Table
-    await expect(page.getByText('Recent Journeys')).toBeVisible();
-    await expect(page.locator('table')).toContainText('18.5 km');
-    await expect(page.locator('table')).toContainText('15.2');
+    await expect(journeys.getByRole('table')).toContainText('18.5 km');
+    await expect(journeys.getByRole('table')).toContainText('15.2');
 
     // Last recorded readings
     await expect(page.getByText('Last Recorded Readings')).toBeVisible();

@@ -427,7 +427,8 @@ async function authRoutes(fastify, options) {
           userId: auth.type === 'user' ? auth.user.id : 'usr-admin',
           fingerprint: session.fingerprint,
           createdAt: Date.now(),
-          lastSeenAt: Date.now()
+          lastSeenAt: Date.now(),
+          lastUploadAt: null
         };
 
         // Vehicle registry, user assignment and device issuance commit as
@@ -496,6 +497,7 @@ async function authRoutes(fastify, options) {
       fingerprint: d.fingerprint,
       createdAt: d.createdAt,
       lastSeenAt: d.lastSeenAt,
+      lastUploadAt: typeof d.lastUploadAt === 'number' && Number.isFinite(d.lastUploadAt) ? d.lastUploadAt : null,
       tokenMasked: d.tokenPrefix ? `${d.tokenPrefix}...${d.tokenSuffix}` : (d.deviceToken ? `${d.deviceToken.slice(0, 12)}...${d.deviceToken.slice(-4)}` : 'N/A')
     }));
     return reply.send(result);

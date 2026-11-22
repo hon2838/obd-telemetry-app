@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Head from 'next/head';
 import {
   Fuel, TrendingUp, Gauge, Calendar, Trash2, ArrowLeft, PlusCircle, CheckCircle, Car, AlertCircle, Info
@@ -60,9 +60,36 @@ export default function FuelEconomy() {
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
+  const [logsLoading, setLogsLoading] = useState(true);
+  const [logsLoaded, setLogsLoaded] = useState(false);
+  const [logsError, setLogsError] = useState('');
+  const [logsStale, setLogsStale] = useState(false);
+
+  const [statsLoaded, setStatsLoaded] = useState(false);
+  const [statsError, setStatsError] = useState('');
+  const [statsStale, setStatsStale] = useState(false);
+
+  const activeVehicleIdRef = useRef(activeVehicleId);
+  activeVehicleIdRef.current = activeVehicleId;
+  const vehicleGenerationRef = useRef(0);
+  const logsReqIdRef = useRef(0);
+  const statsReqIdRef = useRef(0);
+
+  const logsLoadedRef = useRef(false);
+  logsLoadedRef.current = logsLoaded;
+  const statsLoadedRef = useRef(false);
+  statsLoadedRef.current = statsLoaded;
+
   useEffect(() => {
+    vehicleGenerationRef.current++;
+    logsReqIdRef.current++;
+    statsReqIdRef.current++;
     setPage(1);
     setLogs([]);
+    setLogsLoading(true);
+    setLogsLoaded(false);
+    setLogsError('');
+    setLogsStale(false);
     setStats({
       averageKmPerLitre: null,
       bestKmPerLitre: null,
@@ -73,22 +100,90 @@ export default function FuelEconomy() {
       cycleCount: 0,
       unknownFillCount: 0
     });
+    setStatsLoaded(false);
+    setStatsError('');
+    setStatsStale(false);
+    setLitresInput('');
+    setOdoInput('');
+    setFillStateInput('unknown');
+    setLoading(false);
     setError('');
     setSuccessMsg('');
   }, [activeVehicleId]);
 
-  const fetchData = async (signal?: AbortSignal) => {
-    const [logsRes, statsRes] = await Promise.all([
-      apiFetch(buildUrl('/api/fuel-logs'), { signal }),
-      apiFetch(buildUrl('/api/fuel-stats'), { signal })
-    ]);
+  const runScopedFetch = async (options: {
+    path: string;
+    label: string;
+    signal?: AbortSignal;
+    reqIdRef: React.MutableRefObject<number>;
+    loadedRef: React.MutableRefObject<boolean>;
+    setLoading?: React.Dispatch<React.SetStateAction<boolean>>;
+    setLoaded: React.Dispatch<React.SetStateAction<boolean>>;
+    setError: React.Dispatch<React.SetStateAction<string>>;
+    setStale: React.Dispatch<React.SetStateAction<boolean>>;
+    onSuccess: (data: any) => void;
+  }) => {
+    const reqVehicle = activeVehicleId;
+    const reqGen = vehicleGenerationRef.current;
+    const reqId = ++options.reqIdRef.current;
+    const isCurrent = () =>
+      !options.signal?.aborted &&
+      activeVehicleIdRef.current === reqVehicle &&
+      vehicleGenerationRef.current === reqGen &&
+      options.reqIdRef.current === reqId;
 
-    if (!logsRes.ok) throw new Error(`Fuel logs HTTP ${logsRes.status}`);
-    if (!statsRes.ok) throw new Error(`Fuel stats HTTP ${statsRes.status}`);
+    if (!options.loadedRef.current) {
+      options.setLoading?.(true);
+    }
 
-    const [logsData, statsData] = await Promise.all([logsRes.json(), statsRes.json()]);
-    setLogs(Array.isArray(logsData) ? logsData : []);
-    setStats(statsData || {
+    try {
+      const res = await apiFetch(buildUrl(options.path), { signal: options.signal });
+      if (!res.ok) throw new Error(`${options.label} HTTP ${res.status}`);
+      const data = await res.json();
+      if (!isCurrent()) return;
+      options.onSuccess(data);
+      options.setLoaded(true);
+      options.setError('');
+      options.setStale(false);
+    } catch (err) {
+      if (isCurrent() && !isAbortError(err)) {
+        const message = err instanceof Error ? err.message : `Unable to load ${options.label.toLowerCase()}`;
+        options.setError(message);
+        if (options.loadedRef.current) {
+          options.setStale(true);
+        }
+      }
+      throw err;
+    } finally {
+      if (isCurrent()) {
+        options.setLoading?.(false);
+      }
+    }
+  };
+
+  const fetchLogs = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/fuel-logs',
+    label: 'Fuel logs',
+    signal,
+    reqIdRef: logsReqIdRef,
+    loadedRef: logsLoadedRef,
+    setLoading: setLogsLoading,
+    setLoaded: setLogsLoaded,
+    setError: setLogsError,
+    setStale: setLogsStale,
+    onSuccess: (logsData) => setLogs(Array.isArray(logsData) ? logsData : []),
+  });
+
+  const fetchStats = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/fuel-stats',
+    label: 'Fuel stats',
+    signal,
+    reqIdRef: statsReqIdRef,
+    loadedRef: statsLoadedRef,
+    setLoaded: setStatsLoaded,
+    setError: setStatsError,
+    setStale: setStatsStale,
+    onSuccess: (statsData) => setStats(statsData || {
       averageKmPerLitre: null,
       bestKmPerLitre: null,
       worstKmPerLitre: null,
@@ -97,7 +192,18 @@ export default function FuelEconomy() {
       logCount: 0,
       cycleCount: 0,
       unknownFillCount: 0
-    });
+    }),
+  });
+
+  const fetchData = async (signal?: AbortSignal) => {
+    const results = await Promise.allSettled([
+      fetchLogs(signal),
+      fetchStats(signal),
+    ]);
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (rejected) {
+      throw rejected.reason;
+    }
   };
 
   useVisibilityPolling(fetchData, 10000, [activeVehicleId, buildUrl]);
@@ -140,6 +246,12 @@ export default function FuelEconomy() {
       }
     }
 
+    const requestGeneration = vehicleGenerationRef.current;
+    const requestVehicleId = activeVehicleIdRef.current;
+    const isSameContext = () =>
+      vehicleGenerationRef.current === requestGeneration &&
+      activeVehicleIdRef.current === requestVehicleId;
+
     setLoading(true);
 
     try {
@@ -156,34 +268,50 @@ export default function FuelEconomy() {
         })
       });
 
+      if (!isSameContext()) return;
+
       if (res.ok) {
         setSuccessMsg('Refuel logged successfully!');
         setLitresInput('');
         setOdoInput('');
         setFillStateInput('unknown');
-        fetchData();
+        void fetchData().catch(() => undefined);
       } else {
         const errData = await res.json().catch(() => ({}));
+        if (!isSameContext()) return;
         setError(errData.error || 'Failed to submit refuel log.');
       }
     } catch (err) {
-      setError('Network error, could not reach API server.');
+      if (isSameContext()) {
+        setError('Network error, could not reach API server.');
+      }
     } finally {
-      setLoading(false);
+      if (isSameContext()) {
+        setLoading(false);
+      }
     }
   };
 
   const handleDelete = async (id: string | number) => {
     if (!confirm('Are you sure you want to delete this log entry?')) return;
+    const requestGeneration = vehicleGenerationRef.current;
+    const requestVehicleId = activeVehicleIdRef.current;
+    const isSameContext = () =>
+      vehicleGenerationRef.current === requestGeneration &&
+      activeVehicleIdRef.current === requestVehicleId;
+
     try {
       const res = await apiFetch(`/api/fuel-logs/${id}`, { method: 'DELETE' });
+      if (!isSameContext()) return;
       if (res.ok) {
-        fetchData();
+        void fetchData().catch(() => undefined);
       } else {
         alert('Failed to delete log entry.');
       }
     } catch (err) {
-      alert('Network error, could not delete log.');
+      if (isSameContext()) {
+        alert('Network error, could not delete log.');
+      }
     }
   };
 
@@ -227,6 +355,39 @@ export default function FuelEconomy() {
         </span>
       </div>
 
+      {statsError && (
+        <div
+          role="alert"
+          style={{
+            padding: '0.7rem 0.9rem',
+            borderRadius: 'var(--radius-sm)',
+            background: statsStale ? 'var(--accent-amber-bg)' : 'var(--accent-red-bg)',
+            border: `1px solid ${statsStale ? 'var(--accent-amber)' : 'var(--accent-red)'}`,
+            color: statsStale ? 'var(--accent-amber)' : 'var(--accent-red)',
+            fontSize: '0.8rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            flexWrap: 'wrap'
+          }}
+        >
+          <span>
+            {statsStale
+              ? `Showing last loaded fuel statistics (stale): ${statsError}`
+              : `Could not load fuel statistics: ${statsError}`}
+          </span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => { void fetchStats().catch(() => undefined); }}
+            style={{ padding: '0.28rem 0.6rem', fontSize: '0.76rem' }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Stats Cards */}
       <div style={{
         display: 'grid',
@@ -239,15 +400,19 @@ export default function FuelEconomy() {
             <TrendingUp size={16} color="var(--accent-green)" />
           </div>
           <div className="metric-summary-value">
-            {(stats.cycleCount || 0) > 0 && typeof stats.averageKmPerLitre === 'number'
+            {!statsLoaded
+              ? '—'
+              : (stats.cycleCount || 0) > 0 && typeof stats.averageKmPerLitre === 'number'
               ? stats.averageKmPerLitre.toFixed(2)
               : 'N/A'}
-            {(stats.cycleCount || 0) > 0 && typeof stats.averageKmPerLitre === 'number' && stats.averageKmPerLitre > 0 && (
+            {statsLoaded && (stats.cycleCount || 0) > 0 && typeof stats.averageKmPerLitre === 'number' && stats.averageKmPerLitre > 0 && (
               <small className="metric-summary-unit">km/L</small>
             )}
           </div>
           <div className="metric-summary-subtext">
-            {(stats.cycleCount || 0) > 0 && typeof stats.worstKmPerLitre === 'number' && typeof stats.bestKmPerLitre === 'number'
+            {!statsLoaded
+              ? (statsError ? 'Unavailable' : 'Loading fuel statistics…')
+              : (stats.cycleCount || 0) > 0 && typeof stats.worstKmPerLitre === 'number' && typeof stats.bestKmPerLitre === 'number'
               ? `${stats.cycleCount} full-tank cycles • Range: ${stats.worstKmPerLitre.toFixed(2)} - ${stats.bestKmPerLitre.toFixed(2)} km/L`
               : 'Need two confirmed full fills for one vehicle'}
           </div>
@@ -259,11 +424,15 @@ export default function FuelEconomy() {
             <Fuel size={16} color="var(--accent-cyan)" />
           </div>
           <div className="metric-summary-value">
-            {stats.totalLitres !== null && stats.totalLitres !== undefined ? stats.totalLitres.toFixed(2) : '0.00'}
-            <small className="metric-summary-unit">L</small>
+            {!statsLoaded
+              ? '—'
+              : stats.totalLitres !== null && stats.totalLitres !== undefined
+              ? stats.totalLitres.toFixed(2)
+              : '0.00'}
+            {statsLoaded && <small className="metric-summary-unit">L</small>}
           </div>
           <div className="metric-summary-subtext">
-            Across {stats.logCount} total logs
+            {statsLoaded ? `Across ${stats.logCount} total logs` : (statsError ? 'Unavailable' : 'Loading…')}
           </div>
         </div>
 
@@ -273,12 +442,22 @@ export default function FuelEconomy() {
             <Gauge size={16} color="var(--accent-cyan)" />
           </div>
           <div className="metric-summary-value">
-            {stats.totalDistance !== null && stats.totalDistance !== undefined ? stats.totalDistance.toFixed(2) : '0.00'}
-            <small className="metric-summary-unit">km</small>
+            {!statsLoaded
+              ? '—'
+              : stats.totalDistance !== null && stats.totalDistance !== undefined
+              ? stats.totalDistance.toFixed(2)
+              : '0.00'}
+            {statsLoaded && <small className="metric-summary-unit">km</small>}
           </div>
           <div className="metric-summary-subtext">
-            {activeVehicle
-              ? (logs.length > 0 && Number.isFinite(Math.max(...logs.map(l => l.odometer)))
+            {!statsLoaded
+              ? (statsError ? 'Unavailable' : 'Loading…')
+              : activeVehicle
+              ? (!logsLoaded && logsError
+                ? 'Odometer unavailable'
+                : !logsLoaded
+                ? 'Loading odometer…'
+                : logs.length > 0 && Number.isFinite(Math.max(...logs.map(l => l.odometer)))
                 ? `Current Odo: ${Math.max(...logs.map(l => l.odometer)).toFixed(2)} km`
                 : 'No odometer reading logged')
               : 'Sum of each vehicle’s recorded odometer span'}
@@ -302,11 +481,71 @@ export default function FuelEconomy() {
               </h2>
             </div>
             <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-              {logs.length} entries
+              {logsLoaded ? `${logs.length} entries` : logsLoading ? 'Loading…' : 'Unavailable'}
             </span>
           </div>
 
-          {logs.length === 0 ? (
+          {logsLoaded && logsStale && logsError && (
+            <div
+              role="alert"
+              style={{
+                padding: '0.7rem 0.9rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-amber-bg)',
+                border: '1px solid var(--accent-amber)',
+                color: 'var(--accent-amber)',
+                fontSize: '0.8rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span>Showing last loaded refuel logs (stale): {logsError}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => { void fetchLogs().catch(() => undefined); }}
+                style={{ padding: '0.28rem 0.6rem', fontSize: '0.76rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!logsLoaded && logsError ? (
+            <div
+              role="alert"
+              style={{
+                padding: '1rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-red-bg)',
+                border: '1px solid var(--accent-red)',
+                color: 'var(--accent-red)',
+                fontSize: '0.825rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span>Could not load refuel logs: {logsError}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => { void fetchLogs().catch(() => undefined); }}
+                style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          ) : !logsLoaded ? (
+            <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Loading refuel logs…
+            </div>
+          ) : logs.length === 0 ? (
             <EmptyState
               icon={<Fuel size={32} />}
               title="No refuel entries logged"

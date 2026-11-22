@@ -3,7 +3,7 @@ const { DatabaseSync } = require('node:sqlite');
 
 const SUPPORTED_RECORD_FIELDS = new Set([
   'timestamp', 'vehicleId', 'eventId', 'receivedAt', 'ingestSeq',
-  'rpm', 'speed', 'coolantTemp', 'latitude', 'longitude', 'altitude', 'gpsSpeed',
+  'rpm', 'speed', 'coolantTemp', 'latitude', 'longitude', 'altitude', 'gpsSpeed', 'gpsSpeedValid',
   'engineLoad', 'throttlePos', 'fuelLevel', 'ambientTemp', 'voltage', 'batteryVoltage',
   'accelTime', 'alertCoolant', 'alertVoltage', 'accOn', 'headlightOn', 'volume',
   'wifiSsid', 'btConnected',
@@ -32,6 +32,7 @@ function initSqliteStorage(sqlitePath) {
       longitude REAL,
       altitude REAL,
       gps_speed REAL,
+      gps_speed_valid INTEGER,
       engine_load REAL,
       throttle_pos REAL,
       fuel_level REAL,
@@ -78,7 +79,8 @@ function initSqliteStorage(sqlitePath) {
   const extendedColumns = {
     maf_gps: 'REAL', fuel_system_status: 'INTEGER',
     estimated_fuel_rate_lph: 'REAL', estimated_fuel_economy_kml: 'REAL',
-    iat: 'REAL', map: 'REAL'
+    iat: 'REAL', map: 'REAL',
+    gps_speed_valid: 'INTEGER'
   };
   const existingColumns = new Set(db.prepare('PRAGMA table_info(telemetry)').all().map(row => row.name));
   db.exec('BEGIN IMMEDIATE');
@@ -144,7 +146,7 @@ function initSqliteStorage(sqlitePath) {
   const insertStmt = db.prepare(`
     INSERT INTO telemetry (
       timestamp, vehicle_id, event_id, rpm, speed, coolant_temp,
-      latitude, longitude, altitude, gps_speed, engine_load,
+      latitude, longitude, altitude, gps_speed, gps_speed_valid, engine_load,
       throttle_pos, fuel_level, ambient_temp, voltage, battery_voltage,
       accel_time, alert_coolant, alert_voltage, acc_on, headlight_on,
       volume, wifi_ssid, bt_connected, received_at, ingest_seq,
@@ -152,7 +154,7 @@ function initSqliteStorage(sqlitePath) {
       iat, map
     ) VALUES (
       ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
@@ -173,6 +175,7 @@ function initSqliteStorage(sqlitePath) {
       r.longitude ?? null,
       r.altitude ?? null,
       r.gpsSpeed ?? null,
+      r.gpsSpeedValid === true ? 1 : (r.gpsSpeedValid === false ? 0 : null),
       r.engineLoad ?? null,
       r.throttlePos ?? null,
       r.fuelLevel ?? null,
@@ -212,6 +215,9 @@ function initSqliteStorage(sqlitePath) {
     if (row.longitude !== null) record.longitude = row.longitude;
     if (row.altitude !== null) record.altitude = row.altitude;
     if (row.gps_speed !== null) record.gpsSpeed = row.gps_speed;
+    if (row.gps_speed_valid !== null && row.gps_speed_valid !== undefined) {
+      record.gpsSpeedValid = row.gps_speed_valid === 1;
+    }
     if (row.engine_load !== null) record.engineLoad = row.engine_load;
     if (row.throttle_pos !== null) record.throttlePos = row.throttle_pos;
     if (row.fuel_level !== null) record.fuelLevel = row.fuel_level;
@@ -246,6 +252,9 @@ function initSqliteStorage(sqlitePath) {
     if (row.rpm !== null) record.rpm = row.rpm;
     if (row.speed !== null) record.speed = row.speed;
     if (row.gps_speed !== null) record.gpsSpeed = row.gps_speed;
+    if (row.gps_speed_valid !== null && row.gps_speed_valid !== undefined) {
+      record.gpsSpeedValid = row.gps_speed_valid === 1;
+    }
     if (row.latitude !== null) record.latitude = row.latitude;
     if (row.longitude !== null) record.longitude = row.longitude;
     if (row.fuel_level !== null) record.fuelLevel = row.fuel_level;
@@ -291,8 +300,18 @@ function initSqliteStorage(sqlitePath) {
       }
       return counts;
     },
-    getLatest(requestedVehicleId = null, authorizedScope = null) {
+    getLatest(requestedVehicleId = null, authorizedScope = null, maxTimestamp = null) {
       const scope = buildScopeClause(requestedVehicleId, authorizedScope);
+      if (typeof maxTimestamp === 'number' && Number.isFinite(maxTimestamp)) {
+        const plausibleSql = `
+          SELECT * FROM telemetry
+          WHERE ${scope.where} AND timestamp > 0 AND timestamp <= ?
+          ORDER BY timestamp DESC, ingest_seq DESC
+          LIMIT 1
+        `;
+        const plausibleRow = db.prepare(plausibleSql).get(...scope.params, maxTimestamp);
+        if (plausibleRow) return rowToRecord(plausibleRow);
+      }
       const sql = `
         SELECT * FROM telemetry
         WHERE ${scope.where}
@@ -301,6 +320,17 @@ function initSqliteStorage(sqlitePath) {
       `;
       const row = db.prepare(sql).get(...scope.params);
       return row ? rowToRecord(row) : null;
+    },
+    getEarliestFutureTimestamp(requestedVehicleId = null, authorizedScope = null, afterTimestamp) {
+      if (typeof afterTimestamp !== 'number' || !Number.isFinite(afterTimestamp)) return null;
+      const scope = buildScopeClause(requestedVehicleId, authorizedScope);
+      const row = db.prepare(`
+        SELECT timestamp FROM telemetry
+        WHERE ${scope.where} AND timestamp > ?
+        ORDER BY timestamp ASC
+        LIMIT 1
+      `).get(...scope.params, afterTimestamp);
+      return row ? Number(row.timestamp) : null;
     },
     getSnapshotTail(limit, cursor = null, requestedVehicleId = null, authorizedScope = null) {
       const scope = buildScopeClause(requestedVehicleId, authorizedScope);
@@ -376,12 +406,14 @@ function initSqliteStorage(sqlitePath) {
       }
 
       // Bounded streaming downsampling matching downsampleTelemetrySeries bit-for-bit
-      const rawSpeedValue = row => row.speed !== null && row.speed !== undefined ? (Number(row.speed) || 0) : (Number(row.gps_speed) || 0);
+      const rawSpeedValue = row => row.speed !== null && row.speed !== undefined
+        ? (Number(row.speed) || 0)
+        : (row.gps_speed_valid === 0 ? 0 : (Number(row.gps_speed) || 0));
       const rawRpmValue = row => Number(row.rpm) || 0;
 
       // Pass 1 (lightweight scalar scan):
       const scalarSql = `
-        SELECT speed, gps_speed, rpm FROM telemetry
+        SELECT speed, gps_speed, gps_speed_valid, rpm FROM telemetry
         WHERE ${scope.where} AND timestamp >= ? AND timestamp <= ?
         ORDER BY timestamp ASC, ingest_seq ASC
       `;
@@ -545,7 +577,9 @@ function initSqliteStorage(sqlitePath) {
         if (typeof fullIter.return === 'function') fullIter.return();
       }
 
-      const recSpeed = rec => rec.speed !== null && rec.speed !== undefined ? (Number(rec.speed) || 0) : (Number(rec.gpsSpeed) || 0);
+      const recSpeed = rec => rec.speed !== null && rec.speed !== undefined
+        ? (Number(rec.speed) || 0)
+        : (rec.gpsSpeedValid === false ? 0 : (Number(rec.gpsSpeed) || 0));
       const recRpm = rec => Number(rec.rpm) || 0;
 
       if (selected.length >= pointLimit) {
@@ -634,10 +668,25 @@ function initSqliteStorage(sqlitePath) {
     },
     getTopSpeed(requestedVehicleId = null, authorizedScope = null) {
       const scope = buildScopeClause(requestedVehicleId, authorizedScope);
+      const effectiveSpeedExpr = `
+        CASE
+          WHEN speed IS NOT NULL AND speed >= 0 AND speed <= 500 THEN speed
+          WHEN gps_speed_valid = 0 THEN NULL
+          WHEN gps_speed_valid = 1 AND gps_speed IS NOT NULL AND gps_speed >= 0 AND gps_speed <= 500 THEN gps_speed
+          WHEN gps_speed_valid IS NULL
+            AND gps_speed IS NOT NULL AND gps_speed > 0 AND gps_speed <= 500
+            AND latitude IS NOT NULL AND longitude IS NOT NULL
+            AND latitude >= -90 AND latitude <= 90
+            AND longitude >= -180 AND longitude <= 180
+            AND NOT (latitude = 0 AND longitude = 0)
+          THEN gps_speed
+          ELSE NULL
+        END
+      `;
       const sql = `
         SELECT * FROM telemetry
-        WHERE ${scope.where} AND COALESCE(speed, gps_speed, 0) > 0
-        ORDER BY COALESCE(speed, gps_speed, 0) DESC, ingest_seq ASC
+        WHERE ${scope.where} AND (${effectiveSpeedExpr}) > 0
+        ORDER BY (${effectiveSpeedExpr}) DESC, ingest_seq ASC
         LIMIT 1
       `;
       const row = db.prepare(sql).get(...scope.params);
@@ -709,7 +758,7 @@ function initSqliteStorage(sqlitePath) {
         params = vehicleFilter.slice();
       }
       const sql = `
-        SELECT timestamp, vehicle_id, event_id, ingest_seq, rpm, speed, gps_speed,
+        SELECT timestamp, vehicle_id, event_id, ingest_seq, rpm, speed, gps_speed, gps_speed_valid,
                latitude, longitude, fuel_level, fuel_system_status, estimated_fuel_rate_lph
         FROM telemetry
         WHERE ${where}
@@ -827,7 +876,8 @@ function initSqliteStorage(sqlitePath) {
       const recordFields = [
         ['rpm', 'rpm'], ['speed', 'speed'], ['coolantTemp', 'coolant_temp'],
         ['latitude', 'latitude'], ['longitude', 'longitude'], ['altitude', 'altitude'],
-        ['gpsSpeed', 'gps_speed'], ['engineLoad', 'engine_load'], ['throttlePos', 'throttle_pos'],
+        ['gpsSpeed', 'gps_speed'], ['gpsSpeedValid', 'gps_speed_valid'],
+        ['engineLoad', 'engine_load'], ['throttlePos', 'throttle_pos'],
         ['fuelLevel', 'fuel_level'], ['ambientTemp', 'ambient_temp'], ['voltage', 'voltage'],
         ['batteryVoltage', 'battery_voltage'], ['accelTime', 'accel_time'],
         ['alertCoolant', 'alert_coolant'], ['alertVoltage', 'alert_voltage'],
@@ -843,7 +893,7 @@ function initSqliteStorage(sqlitePath) {
             existing.event_id !== (input.eventId || null) || Number(existing.ingest_seq) !== input.ingestSeq) return false;
         for (const [key, column] of recordFields) {
           let value = input[key] ?? null;
-          if (['alert_coolant', 'alert_voltage', 'acc_on', 'headlight_on', 'bt_connected'].includes(column)) {
+          if (['gps_speed_valid', 'alert_coolant', 'alert_voltage', 'acc_on', 'headlight_on', 'bt_connected'].includes(column)) {
             value = value === true ? 1 : (value === false ? 0 : null);
           }
           const actual = existing[column];

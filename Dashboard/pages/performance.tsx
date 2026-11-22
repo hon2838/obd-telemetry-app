@@ -1,23 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Head from 'next/head';
 import Pagination from '../components/Pagination';
 import PageHeader from '../components/PageHeader';
 import EmptyState from '../components/EmptyState';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
 import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { useVehicle } from '../context/VehicleContext';
 import {
-  Zap, Trophy, Clock, ArrowLeft, TrendingUp, Gauge, Calendar, Activity, Car
+  Zap, Trophy, Clock, TrendingUp, Gauge, Activity
 } from 'lucide-react';
 import {
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer
 } from 'recharts';
 
 interface PerformanceRecords {
   best0to100: { time: number; timestamp: number; driveId: string | number | null } | null;
   topSpeed: { speed: number; timestamp: number; driveId: string | number | null } | null;
   highestRpm: { rpm: number; timestamp: number; driveId: string | number | null } | null;
-  longestDrive: { durationMin: number; driveId: string | number; date: string } | null;
+  longestDrive: { durationMin: number; driveId: string | number | null; date: string } | null;
   totalDrivingTime: number;
   totalDrives: number;
 }
@@ -27,8 +27,17 @@ interface AccelerationRun {
   timestamp: number;
   accelTime: number;
   driveId: string | number | null;
-  maxSpeedReached: number;
+  maxSpeedReached: number | null;
 }
+
+const EMPTY_RECORDS: PerformanceRecords = {
+  best0to100: null,
+  topSpeed: null,
+  highestRpm: null,
+  longestDrive: null,
+  totalDrivingTime: 0,
+  totalDrives: 0
+};
 
 const formatDuration = (mins: number): string => {
   const h = Math.floor(mins / 60);
@@ -37,37 +46,128 @@ const formatDuration = (mins: number): string => {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 };
 
+const formatDriveRef = (driveId: string | number | null | undefined, prefix = 'Drive #'): string | null => {
+  if (driveId === null || driveId === undefined) return null;
+  const trimmed = String(driveId).trim();
+  if (!trimmed || trimmed === 'null') return null;
+  return `${prefix}${trimmed}`;
+};
+
 export default function PerformanceDashboard() {
   const { activeVehicleId, buildUrl } = useVehicle();
-  const [records, setRecords] = useState<PerformanceRecords>({
-    best0to100: null,
-    topSpeed: null,
-    highestRpm: null,
-    longestDrive: null,
-    totalDrivingTime: 0,
-    totalDrives: 0
-  });
+  const [records, setRecords] = useState<PerformanceRecords>(EMPTY_RECORDS);
+  const [recordsLoading, setRecordsLoading] = useState(true);
+  const [recordsLoaded, setRecordsLoaded] = useState(false);
+  const [recordsError, setRecordsError] = useState('');
+  const [recordsStale, setRecordsStale] = useState(false);
+
   const [runs, setRuns] = useState<AccelerationRun[]>([]);
+  const [runsLoading, setRunsLoading] = useState(true);
+  const [runsLoaded, setRunsLoaded] = useState(false);
+  const [runsError, setRunsError] = useState('');
+  const [runsStale, setRunsStale] = useState(false);
+
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
+  const activeVehicleIdRef = useRef(activeVehicleId);
+  activeVehicleIdRef.current = activeVehicleId;
+  const vehicleGenerationRef = useRef(0);
+  const recordsReqIdRef = useRef(0);
+  const runsReqIdRef = useRef(0);
+  const recordsLoadedRef = useRef(false);
+  recordsLoadedRef.current = recordsLoaded;
+  const runsLoadedRef = useRef(false);
+  runsLoadedRef.current = runsLoaded;
+
   useEffect(() => {
+    vehicleGenerationRef.current++;
+    recordsReqIdRef.current++;
+    runsReqIdRef.current++;
     setPage(1);
+    setRecords(EMPTY_RECORDS);
+    setRecordsLoading(true);
+    setRecordsLoaded(false);
+    setRecordsError('');
+    setRecordsStale(false);
+    setRuns([]);
+    setRunsLoading(true);
+    setRunsLoaded(false);
+    setRunsError('');
+    setRunsStale(false);
   }, [activeVehicleId]);
 
+  const fetchRecords = async (signal?: AbortSignal) => {
+    const requestVehicleId = activeVehicleIdRef.current;
+    const requestGeneration = vehicleGenerationRef.current;
+    const requestId = ++recordsReqIdRef.current;
+    const isCurrent = () =>
+      !signal?.aborted &&
+      activeVehicleIdRef.current === requestVehicleId &&
+      vehicleGenerationRef.current === requestGeneration &&
+      recordsReqIdRef.current === requestId;
+
+    try {
+      const res = await apiFetch(buildUrl('/api/performance/records'), { signal });
+      if (!res.ok) throw new Error(`Performance records HTTP ${res.status}`);
+      const data = await res.json();
+      if (!isCurrent()) return;
+      setRecords(data || EMPTY_RECORDS);
+      setRecordsLoaded(true);
+      setRecordsError('');
+      setRecordsStale(false);
+    } catch (err) {
+      if (isCurrent() && !isAbortError(err)) {
+        const message = err instanceof Error ? err.message : 'Unable to load performance records';
+        setRecordsError(message);
+        if (recordsLoadedRef.current) setRecordsStale(true);
+      }
+      throw err;
+    } finally {
+      if (isCurrent()) setRecordsLoading(false);
+    }
+  };
+
+  const fetchRuns = async (signal?: AbortSignal) => {
+    const requestVehicleId = activeVehicleIdRef.current;
+    const requestGeneration = vehicleGenerationRef.current;
+    const requestId = ++runsReqIdRef.current;
+    const isCurrent = () =>
+      !signal?.aborted &&
+      activeVehicleIdRef.current === requestVehicleId &&
+      vehicleGenerationRef.current === requestGeneration &&
+      runsReqIdRef.current === requestId;
+
+    try {
+      const res = await apiFetch(buildUrl('/api/performance/runs'), { signal });
+      if (!res.ok) throw new Error(`Performance runs HTTP ${res.status}`);
+      const data = await res.json();
+      if (!isCurrent()) return;
+      setRuns(Array.isArray(data) ? data : []);
+      setRunsLoaded(true);
+      setRunsError('');
+      setRunsStale(false);
+    } catch (err) {
+      if (isCurrent() && !isAbortError(err)) {
+        const message = err instanceof Error ? err.message : 'Unable to load acceleration runs';
+        setRunsError(message);
+        if (runsLoadedRef.current) setRunsStale(true);
+      }
+      throw err;
+    } finally {
+      if (isCurrent()) setRunsLoading(false);
+    }
+  };
+
   const fetchData = async (signal: AbortSignal) => {
-    const [recordsRes, runsRes] = await Promise.all([
-      apiFetch(buildUrl('/api/performance/records'), { signal }),
-      apiFetch(buildUrl('/api/performance/runs'), { signal }),
+    const results = await Promise.allSettled([
+      fetchRecords(signal),
+      fetchRuns(signal),
     ]);
-    if (!recordsRes.ok) throw new Error(`Performance records HTTP ${recordsRes.status}`);
-    if (!runsRes.ok) throw new Error(`Performance runs HTTP ${runsRes.status}`);
-    const [recordsData, runsData] = await Promise.all([recordsRes.json(), runsRes.json()]);
-    setRecords(recordsData || {
-      best0to100: null, topSpeed: null, highestRpm: null, longestDrive: null,
-      totalDrivingTime: 0, totalDrives: 0
-    });
-    setRuns(Array.isArray(runsData) ? runsData : []);
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (rejected) {
+      throw rejected.reason;
+    }
   };
 
   useVisibilityPolling(fetchData, 10000, [activeVehicleId, buildUrl]);
@@ -85,6 +185,11 @@ export default function PerformanceDashboard() {
       runId: r.id
     })), [runs]);
 
+  const bestDriveRef = formatDriveRef(records.best0to100?.driveId);
+  const topSpeedDriveRef = formatDriveRef(records.topSpeed?.driveId);
+  const highestRpmDriveRef = formatDriveRef(records.highestRpm?.driveId);
+  const longestDriveRef = formatDriveRef(records.longestDrive?.driveId);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       <Head>
@@ -96,6 +201,39 @@ export default function PerformanceDashboard() {
         title="Performance & Records"
         subtitle="Track 0-100 km/h acceleration sprints, top speed records, and session milestones."
       />
+
+      {recordsError && (
+        <div
+          role="alert"
+          style={{
+            padding: '0.75rem 1rem',
+            borderRadius: 'var(--radius-sm)',
+            background: recordsStale ? 'var(--accent-amber-bg)' : 'var(--accent-red-bg)',
+            border: `1px solid ${recordsStale ? 'var(--accent-amber)' : 'var(--accent-red)'}`,
+            color: recordsStale ? 'var(--accent-amber)' : 'var(--accent-red)',
+            fontSize: '0.825rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            flexWrap: 'wrap'
+          }}
+        >
+          <span>
+            {recordsStale
+              ? `Showing last loaded performance records (stale): ${recordsError}`
+              : `Could not load performance records: ${recordsError}`}
+          </span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => { void fetchRecords().catch(() => undefined); }}
+            style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Records Cards Grid */}
       <div style={{
@@ -109,11 +247,17 @@ export default function PerformanceDashboard() {
             <Zap size={16} color="var(--accent-amber)" />
           </div>
           <div className="metric-summary-value" style={{ color: 'var(--accent-amber)' }}>
-            {records.best0to100 && typeof records.best0to100.time === 'number' ? `${records.best0to100.time.toFixed(2)}s` : 'N/A'}
+            {!recordsLoaded
+              ? '—'
+              : records.best0to100 && typeof records.best0to100.time === 'number'
+              ? `${records.best0to100.time.toFixed(2)}s`
+              : 'N/A'}
           </div>
           <div className="metric-summary-subtext">
-            {records.best0to100
-              ? `Drive #${records.best0to100.driveId} at ${new Date(records.best0to100.timestamp).toLocaleTimeString()}`
+            {!recordsLoaded
+              ? (recordsLoading ? 'Loading records…' : 'Unavailable')
+              : records.best0to100
+              ? `${bestDriveRef ? `${bestDriveRef} at ` : ''}${new Date(records.best0to100.timestamp).toLocaleTimeString()}`
               : 'No sprint runs logged'}
           </div>
         </div>
@@ -124,13 +268,17 @@ export default function PerformanceDashboard() {
             <Gauge size={16} color="var(--accent-cyan)" />
           </div>
           <div className="metric-summary-value">
-            {records.topSpeed && typeof records.topSpeed.speed === 'number' && records.topSpeed.speed > 0
+            {!recordsLoaded
+              ? '—'
+              : records.topSpeed && typeof records.topSpeed.speed === 'number' && records.topSpeed.speed > 0
               ? `${Math.round(records.topSpeed.speed)} km/h`
               : 'N/A'}
           </div>
           <div className="metric-summary-subtext">
-            {records.topSpeed && typeof records.topSpeed.speed === 'number' && records.topSpeed.speed > 0
-              ? `Drive #${records.topSpeed.driveId} on ${new Date(records.topSpeed.timestamp).toLocaleDateString()}`
+            {!recordsLoaded
+              ? (recordsLoading ? 'Loading records…' : 'Unavailable')
+              : records.topSpeed && typeof records.topSpeed.speed === 'number' && records.topSpeed.speed > 0
+              ? `${topSpeedDriveRef ? `${topSpeedDriveRef} on ` : ''}${new Date(records.topSpeed.timestamp).toLocaleDateString()}`
               : 'No telemetry logged'}
           </div>
         </div>
@@ -141,13 +289,17 @@ export default function PerformanceDashboard() {
             <Activity size={16} color="var(--accent-cyan)" />
           </div>
           <div className="metric-summary-value">
-            {records.highestRpm && typeof records.highestRpm.rpm === 'number' && records.highestRpm.rpm > 0
+            {!recordsLoaded
+              ? '—'
+              : records.highestRpm && typeof records.highestRpm.rpm === 'number' && records.highestRpm.rpm > 0
               ? `${Math.round(records.highestRpm.rpm).toLocaleString()} RPM`
               : 'N/A'}
           </div>
           <div className="metric-summary-subtext">
-            {records.highestRpm && typeof records.highestRpm.rpm === 'number' && records.highestRpm.rpm > 0
-              ? `Drive #${records.highestRpm.driveId} on ${new Date(records.highestRpm.timestamp).toLocaleDateString()}`
+            {!recordsLoaded
+              ? (recordsLoading ? 'Loading records…' : 'Unavailable')
+              : records.highestRpm && typeof records.highestRpm.rpm === 'number' && records.highestRpm.rpm > 0
+              ? `${highestRpmDriveRef ? `${highestRpmDriveRef} on ` : ''}${new Date(records.highestRpm.timestamp).toLocaleDateString()}`
               : 'No RPM logged'}
           </div>
         </div>
@@ -158,11 +310,17 @@ export default function PerformanceDashboard() {
             <Clock size={16} color="var(--accent-cyan)" />
           </div>
           <div className="metric-summary-value">
-            {records.longestDrive && records.longestDrive.durationMin > 0 ? formatDuration(records.longestDrive.durationMin) : 'N/A'}
+            {!recordsLoaded
+              ? '—'
+              : records.longestDrive && records.longestDrive.durationMin > 0
+              ? formatDuration(records.longestDrive.durationMin)
+              : 'N/A'}
           </div>
           <div className="metric-summary-subtext">
-            {records.longestDrive && records.longestDrive.durationMin > 0
-              ? `Drive #${records.longestDrive.driveId} on ${records.longestDrive.date}`
+            {!recordsLoaded
+              ? (recordsLoading ? 'Loading records…' : 'Unavailable')
+              : records.longestDrive && records.longestDrive.durationMin > 0
+              ? `${longestDriveRef ? `${longestDriveRef} on ` : ''}${records.longestDrive.date}`
               : 'No drive sessions'}
           </div>
         </div>
@@ -183,7 +341,68 @@ export default function PerformanceDashboard() {
             </h2>
           </div>
 
-          {runs.length === 0 ? (
+          {runsError && runsLoaded && (
+            <div
+              role="alert"
+              style={{
+                padding: '0.65rem 0.85rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-amber-bg)',
+                border: '1px solid var(--accent-amber)',
+                color: 'var(--accent-amber)',
+                fontSize: '0.8rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span>Showing last loaded runs (stale): {runsError}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => { void fetchRuns().catch(() => undefined); }}
+                style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!runsLoaded && runsLoading ? (
+            <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Loading acceleration runs…
+            </div>
+          ) : !runsLoaded && runsError ? (
+            <div
+              role="alert"
+              style={{
+                padding: '1.25rem 1rem',
+                background: 'var(--accent-red-bg)',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--accent-red)',
+                color: 'var(--accent-red)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                textAlign: 'center',
+                gap: '0.65rem'
+              }}
+            >
+              <p style={{ fontSize: '0.85rem', margin: 0 }}>
+                Could not load acceleration runs: {runsError}
+              </p>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => { void fetchRuns().catch(() => undefined); }}
+                style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          ) : runsLoaded && runs.length === 0 ? (
             <EmptyState
               icon={<Zap size={32} />}
               title="No sprint runs recorded"
@@ -201,25 +420,30 @@ export default function PerformanceDashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {paginatedRuns.map((run, i) => (
-                    <tr key={run.id || i} style={{ borderBottom: '1px solid var(--border)' }}>
-                      <td style={{ padding: '0.65rem 0.4rem', color: 'var(--text-secondary)' }}>
-                        {new Date(run.timestamp).toLocaleString()}
-                        {records.best0to100?.timestamp === run.timestamp && (
-                          <span style={{ marginLeft: '0.5rem', color: 'var(--accent-amber)', fontSize: '0.75rem' }}>Personal best</span>
-                        )}
-                      </td>
-                      <td style={{ padding: '0.65rem 0.4rem', fontWeight: 600, color: 'var(--accent-amber)', fontVariantNumeric: 'tabular-nums' }}>
-                        {typeof run.accelTime === 'number' && Number.isFinite(run.accelTime) ? `${run.accelTime.toFixed(2)}s` : 'N/A'}
-                      </td>
-                      <td style={{ padding: '0.65rem 0.4rem', fontVariantNumeric: 'tabular-nums' }}>
-                        {typeof run.maxSpeedReached === 'number' ? `${Math.round(run.maxSpeedReached)} km/h` : 'N/A'}
-                      </td>
-                      <td style={{ padding: '0.65rem 0.4rem', color: 'var(--text-muted)' }}>
-                        {run.driveId ? `#${run.driveId}` : '—'}
-                      </td>
-                    </tr>
-                  ))}
+                  {paginatedRuns.map((run, i) => {
+                    const driveLabel = formatDriveRef(run.driveId, '#') ?? '—';
+                    return (
+                      <tr key={run.id || i} style={{ borderBottom: '1px solid var(--border)' }}>
+                        <td style={{ padding: '0.65rem 0.4rem', color: 'var(--text-secondary)' }}>
+                          {new Date(run.timestamp).toLocaleString()}
+                          {records.best0to100?.timestamp === run.timestamp && (
+                            <span style={{ marginLeft: '0.5rem', color: 'var(--accent-amber)', fontSize: '0.75rem' }}>Personal best</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '0.65rem 0.4rem', fontWeight: 600, color: 'var(--accent-amber)', fontVariantNumeric: 'tabular-nums' }}>
+                          {typeof run.accelTime === 'number' && Number.isFinite(run.accelTime) ? `${run.accelTime.toFixed(2)}s` : 'N/A'}
+                        </td>
+                        <td style={{ padding: '0.65rem 0.4rem', fontVariantNumeric: 'tabular-nums' }}>
+                          {typeof run.maxSpeedReached === 'number' && Number.isFinite(run.maxSpeedReached)
+                            ? `${Math.round(run.maxSpeedReached)} km/h`
+                            : 'N/A'}
+                        </td>
+                        <td style={{ padding: '0.65rem 0.4rem', color: 'var(--text-muted)' }}>
+                          {driveLabel}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
               <div style={{ marginTop: '0.75rem' }}>

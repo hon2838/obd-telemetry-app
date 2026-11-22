@@ -907,6 +907,7 @@ class OBDGatewayService : Service(), LocationListener {
                         longitude = gpsFix?.longitude ?: 0.0,
                         altitude = gpsFix?.altitudeMeters ?: 0.0,
                         gpsSpeed = gpsFix?.speedKmh ?: 0.0f,
+                        gpsSpeedValid = gpsFix?.speedKmh != null,
                         engineLoad = engineLoad,
                         throttlePos = throttlePos,
                         fuelLevel = fuelLevel,

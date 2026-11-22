@@ -67,10 +67,10 @@ for (const timestamp of [now + 3600000, 'invalid-timestamp']) {
     await setup(page);
     await readings(page, timestamp);
     await page.goto('/');
-    await expect(page.locator('.metric-summary-card').filter({ hasText: 'Engine Speed' })).toContainText('1,920');
     const status = page.getByRole('region', { name: 'Data freshness' });
+    await expect(status).toContainText('Waiting for a valid reading');
     await expect(status).not.toContainText('Recent sample');
-    await expect(status).toContainText(/awaiting|clock|timestamp|future|invalid|no recent/i);
+    await expect(page.locator('.metric-summary-card').filter({ hasText: 'Engine Speed' })).toContainText('N/A');
     await expect(page.getByTestId('fuel-rate')).toHaveText('Estimated fuel rate: N/A');
   });
 }

@@ -22,6 +22,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.ceil
 
 class MaintenanceActivity : AppCompatActivity() {
 
@@ -163,16 +164,19 @@ class MaintenanceActivity : AppCompatActivity() {
         val kmUntil = item.optDouble("kmUntilDue", Double.NaN)
         val daysSince = item.optInt("daysSinceService", -1)
         val daysUntil = item.optInt("daysUntilDue", Int.MAX_VALUE)
+        val timeUntilDueMs = item.optLong("timeUntilDueMs", Long.MAX_VALUE)
         val notes = item.optString("notes", "")
 
         val chipColor = when (status) {
             "overdue" -> getColor(R.color.accent_red_text)
             "due_soon" -> getColor(R.color.accent_amber)
+            "unknown" -> getColor(R.color.text_muted)
             else -> getColor(R.color.accent_green_text)
         }
         val chipLabel = when (status) {
             "overdue" -> "OVERDUE"
             "due_soon" -> "DUE SOON"
+            "unknown" -> "UNKNOWN"
             else -> "OK"
         }
 
@@ -204,11 +208,17 @@ class MaintenanceActivity : AppCompatActivity() {
 
         if (intervalKm > 0) {
             row.addView(TextView(this).apply {
-                text = buildString {
-                    if (!kmSince.isNaN()) append(String.format(Locale.getDefault(), "%.0f / %d km", kmSince, intervalKm))
-                    if (!kmUntil.isNaN()) {
-                        if (kmUntil <= 0) append(" — overdue!") else append(String.format(Locale.getDefault(), " • %.0f km left", kmUntil))
+                text = if (!kmSince.isNaN() && !kmUntil.isNaN()) {
+                    buildString {
+                        append(String.format(Locale.getDefault(), "%.0f / %d km", kmSince, intervalKm))
+                        when {
+                            kmUntil <= 0 -> append(" — overdue!")
+                            kmUntil < 1 -> append(" • less than 1 km left")
+                            else -> append(String.format(Locale.getDefault(), " • %.0f km left", kmUntil))
+                        }
                     }
+                } else {
+                    "Mileage unknown • every $intervalKm km"
                 }
                 setTextColor(getColor(R.color.text_secondary))
                 textSize = 13f
@@ -217,21 +227,39 @@ class MaintenanceActivity : AppCompatActivity() {
         }
         if (intervalDays > 0) {
             row.addView(TextView(this).apply {
-                text = buildString {
-                    if (daysSince >= 0) append("$daysSince / $intervalDays days")
-                    if (daysUntil != Int.MAX_VALUE) {
-                        if (daysUntil <= 0) append(" — overdue!") else append(" • $daysUntil days left")
+                text = if (daysSince >= 0 && daysUntil != Int.MAX_VALUE) {
+                    buildString {
+                        append("$daysSince / $intervalDays days")
+                        when {
+                            timeUntilDueMs <= 0 || daysUntil <= 0 -> append(" — overdue!")
+                            timeUntilDueMs < 3_600_000 -> append(" • Due today")
+                            timeUntilDueMs < 86_400_000 -> {
+                                val hours = ceil(timeUntilDueMs / 3_600_000.0).toInt()
+                                append(" • Due in $hours ${if (hours == 1) "hour" else "hours"}")
+                            }
+                            else -> append(" • $daysUntil ${if (daysUntil == 1) "day" else "days"} left")
+                        }
                     }
+                } else {
+                    "Date baseline unknown • every $intervalDays days"
                 }
                 setTextColor(getColor(R.color.text_secondary))
                 textSize = 13f
                 setPadding(0, 4, 0, 0)
             })
         }
-        if (!lastServiceOdo.isNaN()) {
+        if (!lastServiceOdo.isNaN() || lastServiceDate > 0) {
+            val parts = mutableListOf<String>()
+            if (!lastServiceOdo.isNaN()) {
+                parts.add("Last service: ${String.format(Locale.getDefault(), "%,.0f", lastServiceOdo)} km")
+            } else {
+                parts.add("Last service: Odometer unknown")
+            }
+            if (lastServiceDate > 0) {
+                parts.add(SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(lastServiceDate)))
+            }
             row.addView(TextView(this).apply {
-                text = "Last service: ${String.format(Locale.getDefault(), "%,.0f", lastServiceOdo)} km" +
-                        if (lastServiceDate > 0) " \u2022 ${SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(lastServiceDate))}" else ""
+                text = parts.joinToString(" \u2022 ")
                 setTextColor(getColor(R.color.text_muted))
                 textSize = 12f
                 setPadding(0, 10, 0, 0)

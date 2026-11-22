@@ -1,25 +1,55 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Head from 'next/head';
+import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
 import { useVehicle } from '../context/VehicleContext';
 import PageHeader from '../components/PageHeader';
 import {
-  Car, ShieldCheck, CheckCircle2, AlertCircle, KeyRound, Radio, Smartphone, Info, ArrowRight
+  ShieldCheck, CheckCircle2, KeyRound, Info, RefreshCw, Clock, ArrowRight
 } from 'lucide-react';
+
+interface ClaimedDeviceState {
+  deviceId: string;
+  vehicleId: string;
+  vehicleName: string;
+  claimedAt: number;
+}
+
+interface FirstUploadState {
+  status: 'waiting' | 'received' | 'error';
+  latestTimestamp: number | null;
+  error: string | null;
+}
 
 export default function PairVehiclePage() {
   const router = useRouter();
-  const { vehicles, refreshVehicles } = useVehicle();
+  const { vehicles, activeVehicleId, isLoading: vehiclesLoading, selectVehicle, refreshVehicles } = useVehicle();
 
   const [pinCode, setPinCode] = useState('');
-  const [selectedVehicleId, setSelectedVehicleId] = useState('default');
+  const [selectedVehicleId, setSelectedVehicleId] = useState('');
   const [isNewVehicle, setIsNewVehicle] = useState(false);
   const [newVehicleName, setNewVehicleName] = useState('');
   const [newTankLitres, setNewTankLitres] = useState(36);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [claimedDevice, setClaimedDevice] = useState<ClaimedDeviceState | null>(null);
+  const [firstUpload, setFirstUpload] = useState<FirstUploadState>({
+    status: 'waiting',
+    latestTimestamp: null,
+    error: null,
+  });
+  const [checkingUpload, setCheckingUpload] = useState(false);
+  const uploadCheckAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uploadCheckAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (router.query.code && typeof router.query.code === 'string') {
@@ -27,18 +57,109 @@ export default function PairVehiclePage() {
     }
   }, [router.query.code]);
 
+  // Keep selectedVehicleId bound to a real authorized vehicle from VehicleContext.
+  useEffect(() => {
+    if (vehicles.length === 0) {
+      setSelectedVehicleId('');
+      return;
+    }
+    if (!vehicles.some(v => v.id === selectedVehicleId)) {
+      const preferred = vehicles.some(v => v.id === activeVehicleId) ? activeVehicleId : vehicles[0].id;
+      setSelectedVehicleId(preferred);
+    }
+  }, [vehicles, activeVehicleId, selectedVehicleId]);
+
+  const checkFirstUpload = useCallback(async (deviceId: string, signal?: AbortSignal) => {
+    if (!deviceId) {
+      setFirstUpload(prev => (prev.status === 'received' ? prev : {
+        status: 'error',
+        latestTimestamp: null,
+        error: 'Claim response did not include a device ID',
+      }));
+      return;
+    }
+    setCheckingUpload(true);
+    try {
+      const res = await apiFetch('/api/devices', { signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const list = await res.json();
+      if (!mountedRef.current || signal?.aborted) return;
+      const matched = Array.isArray(list) ? list.find((d: any) => d && d.id === deviceId) : null;
+      if (!matched) {
+        setFirstUpload(prev => (prev.status === 'received' ? prev : {
+          status: 'error',
+          latestTimestamp: null,
+          error: 'Paired device not found or was revoked.',
+        }));
+        return;
+      }
+      const uploadTs = matched.lastUploadAt;
+      if (typeof uploadTs === 'number' && Number.isFinite(uploadTs) && uploadTs > 0) {
+        setFirstUpload({
+          status: 'received',
+          latestTimestamp: uploadTs,
+          error: null,
+        });
+      } else {
+        setFirstUpload(prev => (prev.status === 'received' ? prev : {
+          status: 'waiting',
+          latestTimestamp: null,
+          error: null,
+        }));
+      }
+    } catch (err) {
+      if (!mountedRef.current || signal?.aborted || isAbortError(err)) return;
+      const message = err instanceof Error ? err.message : 'Unable to check upload status';
+      setFirstUpload(prev => (prev.status === 'received' ? prev : {
+        status: 'error',
+        latestTimestamp: null,
+        error: message,
+      }));
+    } finally {
+      if (mountedRef.current && !signal?.aborted) {
+        setCheckingUpload(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!claimedDevice || firstUpload.status === 'received') return;
+    let disposed = false;
+
+    const runCheck = () => {
+      if (disposed) return;
+      uploadCheckAbortRef.current?.abort();
+      const controller = new AbortController();
+      uploadCheckAbortRef.current = controller;
+      void checkFirstUpload(claimedDevice.deviceId, controller.signal);
+    };
+
+    runCheck();
+    const timer = setInterval(runCheck, 5000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      uploadCheckAbortRef.current?.abort();
+    };
+  }, [claimedDevice, firstUpload.status, checkFirstUpload]);
+
+  const hasValidVehicleTarget = isNewVehicle
+    ? newVehicleName.trim().length > 0
+    : vehicles.some(v => v.id === selectedVehicleId);
+
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!pinCode.trim() || !hasValidVehicleTarget) return;
+
     setError(null);
-    setSuccess(null);
     setLoading(true);
 
     try {
-      const payload: any = {
+      const payload: Record<string, unknown> = {
         pairingCode: pinCode.trim(),
       };
 
-      if (isNewVehicle && newVehicleName.trim()) {
+      if (isNewVehicle) {
         payload.newVehicleName = newVehicleName.trim();
         payload.tankLitres = Number(newTankLitres) || 36;
       } else {
@@ -56,17 +177,33 @@ export default function PairVehiclePage() {
         throw new Error(data.error || 'Failed to claim and pair vehicle device');
       }
 
-      setSuccess(
-        `Head unit successfully authorized for "${data.vehicleName || 'Vehicle'}"! Next steps: Plug your OBD-II adapter into the vehicle OBD port and start driving. Live telemetry will upload automatically once connected.`
-      );
+      const claimedDeviceId = typeof data.deviceId === 'string' ? data.deviceId : '';
+      const targetVehicleId = typeof data.vehicleId === 'string' && data.vehicleId
+        ? data.vehicleId
+        : (isNewVehicle ? '' : selectedVehicleId);
+      const targetVehicleName = typeof data.vehicleName === 'string' && data.vehicleName
+        ? data.vehicleName
+        : (isNewVehicle ? newVehicleName.trim() : (vehicles.find(v => v.id === targetVehicleId)?.name || 'Vehicle'));
+
       await refreshVehicles();
-      setTimeout(() => {
-        router.push('/garage');
-      }, 3500);
+      if (!mountedRef.current) return;
+      if (targetVehicleId) {
+        selectVehicle(targetVehicleId);
+      }
+      setFirstUpload({ status: 'waiting', latestTimestamp: null, error: null });
+      setClaimedDevice({
+        deviceId: claimedDeviceId,
+        vehicleId: targetVehicleId,
+        vehicleName: targetVehicleName,
+        claimedAt: Date.now(),
+      });
     } catch (err: any) {
+      if (!mountedRef.current) return;
       setError(err.message || 'Error pairing device');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -107,29 +244,127 @@ export default function PairVehiclePage() {
         </div>
       </div>
 
+      {/* Post-Claim Verification Steps */}
+      {claimedDevice && (
+        <section
+          className="glass-panel"
+          aria-label="Pairing verification status"
+          style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.9rem', borderColor: 'var(--accent-green)' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <strong style={{ fontSize: '0.95rem', color: 'var(--text-primary)' }}>
+              Pairing Checklist — {claimedDevice.vehicleName}
+            </strong>
+            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+              Authorized {new Date(claimedDevice.claimedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+            {/* Step 1: Device authorized */}
+            <div style={{
+              padding: '0.75rem 0.9rem',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--accent-green-bg)',
+              border: '1px solid var(--accent-green)',
+              color: 'var(--accent-green)',
+              fontSize: '0.85rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.6rem',
+            }}>
+              <CheckCircle2 size={18} style={{ flexShrink: 0 }} />
+              <div>
+                <strong style={{ display: 'block' }}>Device authorized</strong>
+                <span style={{ fontSize: '0.78rem', opacity: 0.9 }}>
+                  Head unit token issued for {claimedDevice.vehicleName}.
+                </span>
+              </div>
+            </div>
+
+            {/* Step 2: First upload received */}
+            <div style={{
+              padding: '0.75rem 0.9rem',
+              borderRadius: 'var(--radius-sm)',
+              background: firstUpload.status === 'received'
+                ? 'var(--accent-green-bg)'
+                : firstUpload.status === 'error'
+                ? 'var(--accent-amber-bg)'
+                : 'var(--surface-inset)',
+              border: `1px solid ${
+                firstUpload.status === 'received'
+                  ? 'var(--accent-green)'
+                  : firstUpload.status === 'error'
+                  ? 'var(--accent-amber)'
+                  : 'var(--border)'
+              }`,
+              color: firstUpload.status === 'received'
+                ? 'var(--accent-green)'
+                : firstUpload.status === 'error'
+                ? 'var(--accent-amber)'
+                : 'var(--text-primary)',
+              fontSize: '0.85rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              flexWrap: 'wrap',
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                {firstUpload.status === 'received' ? (
+                  <CheckCircle2 size={18} style={{ flexShrink: 0 }} />
+                ) : (
+                  <Clock size={18} style={{ flexShrink: 0 }} />
+                )}
+                <div>
+                  <strong style={{ display: 'block' }}>First upload received</strong>
+                  <span style={{ fontSize: '0.78rem', color: firstUpload.status === 'received' ? 'inherit' : 'var(--text-secondary)' }}>
+                    {firstUpload.status === 'received' && firstUpload.latestTimestamp
+                      ? `Telemetry sample arrived at ${new Date(firstUpload.latestTimestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}.`
+                      : firstUpload.status === 'error'
+                      ? `Could not verify upload status (${firstUpload.error}).`
+                      : 'Waiting for first telemetry upload from this paired head unit.'}
+                  </span>
+                </div>
+              </div>
+
+              {firstUpload.status !== 'received' && claimedDevice.deviceId && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={checkingUpload}
+                  onClick={() => {
+                    uploadCheckAbortRef.current?.abort();
+                    const controller = new AbortController();
+                    uploadCheckAbortRef.current = controller;
+                    void checkFirstUpload(claimedDevice.deviceId, controller.signal);
+                  }}
+                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.78rem' }}
+                >
+                  <RefreshCw size={13} />
+                  <span>{checkingUpload ? 'Checking...' : 'Check now'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', paddingTop: '0.25rem' }}>
+            <Link href="/" className="btn-primary">
+              <span>View readings</span>
+              <ArrowRight size={15} />
+            </Link>
+            <Link href="/garage" className="btn-secondary">
+              <span>Manage garage</span>
+            </Link>
+          </div>
+        </section>
+      )}
+
       {/* Form Card */}
       <div className="glass-panel" style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
         {error && (
           <div className="form-error">
             {error}
-          </div>
-        )}
-
-        {success && (
-          <div style={{
-            padding: '0.85rem 1rem',
-            borderRadius: 'var(--radius-sm)',
-            background: 'var(--accent-green-bg)',
-            border: '1px solid var(--accent-green)',
-            color: 'var(--accent-green)',
-            fontSize: '0.85rem',
-            lineHeight: 1.45,
-            display: 'flex',
-            alignItems: 'flex-start',
-            gap: '0.6rem'
-          }}>
-            <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{success}</span>
           </div>
         )}
 
@@ -167,7 +402,7 @@ export default function PairVehiclePage() {
 
           {/* Vehicle Assignment */}
           <div>
-            <label className="form-label" style={{ fontWeight: 600 }}>
+            <label htmlFor="pair-vehicle-select" className="form-label" style={{ fontWeight: 600 }}>
               Assign to Vehicle Profile
             </label>
 
@@ -191,17 +426,33 @@ export default function PairVehiclePage() {
             </div>
 
             {!isNewVehicle ? (
-              <select
-                value={selectedVehicleId}
-                onChange={(e) => setSelectedVehicleId(e.target.value)}
-                className="form-select"
-              >
-                {vehicles.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name} ({v.id}) {v.tankLitres ? `— ${v.tankLitres}L` : ''}
-                  </option>
-                ))}
-              </select>
+              vehicles.length > 0 ? (
+                <select
+                  id="pair-vehicle-select"
+                  value={selectedVehicleId}
+                  onChange={(e) => setSelectedVehicleId(e.target.value)}
+                  className="form-select"
+                >
+                  {vehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.id}) {v.tankLitres ? `— ${v.tankLitres}L` : ''}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div style={{
+                  padding: '0.75rem 0.85rem',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--surface-inset)',
+                  border: '1px solid var(--border)',
+                  fontSize: '0.825rem',
+                  color: 'var(--text-secondary)',
+                }}>
+                  {vehiclesLoading
+                    ? 'Loading authorized vehicles...'
+                    : 'No authorized vehicles found. Switch to “+ Add New Vehicle” or ask an administrator to assign one.'}
+                </div>
+              )
             ) : (
               <div style={{
                 padding: '0.85rem',
@@ -213,10 +464,11 @@ export default function PairVehiclePage() {
                 gap: '0.75rem'
               }}>
                 <div>
-                  <label className="form-label">
+                  <label htmlFor="pair-new-vehicle-name" className="form-label">
                     Vehicle Name / Model
                   </label>
                   <input
+                    id="pair-new-vehicle-name"
                     type="text"
                     placeholder="e.g. Perodua Axia SE"
                     value={newVehicleName}
@@ -226,10 +478,11 @@ export default function PairVehiclePage() {
                   />
                 </div>
                 <div>
-                  <label className="form-label">
+                  <label htmlFor="pair-new-tank-litres" className="form-label">
                     Fuel Tank Capacity (Litres)
                   </label>
                   <input
+                    id="pair-new-tank-litres"
                     type="number"
                     step="0.1"
                     placeholder="36"
@@ -244,7 +497,7 @@ export default function PairVehiclePage() {
 
           <button
             type="submit"
-            disabled={loading || !pinCode.trim()}
+            disabled={loading || !pinCode.trim() || !hasValidVehicleTarget}
             className="btn-primary"
             style={{ width: '100%', padding: '0.75rem', marginTop: '0.5rem' }}
           >

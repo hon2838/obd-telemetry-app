@@ -291,6 +291,34 @@ class OutboxUploaderTest {
         assertEquals(0, db.telemetryDao().countUnsyncedForVehicle("a"))
     }
 
+    @Test
+    fun serializesGpsSpeedValidityStatesAndLegacyFallback() = runBlocking(Dispatchers.IO) {
+        failingVehicle = "none"
+        insertTelemetry("a")
+        val template = db.telemetryDao().getUnsyncedRecordsForVehicle("a").single()
+        db.telemetryDao().insert(template.copy(
+            id = 0, eventId = "gps-valid-zero", timestamp = 2L,
+            latitude = 3.1, longitude = 101.6, gpsSpeed = 0f, gpsSpeedValid = true
+        ))
+        db.telemetryDao().insert(template.copy(
+            id = 0, eventId = "gps-invalid", timestamp = 3L,
+            latitude = 3.1, longitude = 101.6, gpsSpeed = 0f, gpsSpeedValid = false
+        ))
+        OutboxUploader.drainOutbox(context)
+
+        val validZero = uploadedTelemetry.first { it.getString("eventId") == "gps-valid-zero" }
+        assertEquals(0.0, validZero.getDouble("gpsSpeed"), 0.0)
+        assertTrue(validZero.getBoolean("gpsSpeedValid"))
+
+        val invalid = uploadedTelemetry.first { it.getString("eventId") == "gps-invalid" }
+        assertTrue(invalid.isNull("gpsSpeed"))
+        assertFalse(invalid.getBoolean("gpsSpeedValid"))
+
+        val legacy = uploadedTelemetry.first { it.getString("eventId") == "telemetry-a" }
+        assertEquals(0.0, legacy.getDouble("gpsSpeed"), 0.0)
+        assertFalse(legacy.has("gpsSpeedValid"))
+    }
+
     @Test fun permanentMissingCommandRetainsItsResultAndDoesNotRetryOrExecuteAgain() = runBlocking(Dispatchers.IO) {
         ackCode = 404
         ackBody = """{"code":"COMMAND_NOT_FOUND","retryable":false}"""

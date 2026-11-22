@@ -376,7 +376,20 @@ object OutboxUploader {
                 put("latitude", record.latitude)
                 put("longitude", record.longitude)
                 put("altitude", record.altitude)
-                put("gpsSpeed", record.gpsSpeed.toDouble())
+                when (record.gpsSpeedValid) {
+                    true -> {
+                        put("gpsSpeed", record.gpsSpeed.toDouble())
+                        put("gpsSpeedValid", true)
+                    }
+                    false -> {
+                        put("gpsSpeed", JSONObject.NULL)
+                        put("gpsSpeedValid", false)
+                    }
+                    null -> {
+                        // Pre-v12 legacy queued row: omit gpsSpeedValid so server treats ambiguous zero as unavailable.
+                        put("gpsSpeed", record.gpsSpeed.toDouble())
+                    }
+                }
                 put("engineLoad", record.engineLoad ?: JSONObject.NULL)
                 put("throttlePos", record.throttlePos ?: JSONObject.NULL)
                 put("fuelLevel", record.fuelLevel ?: JSONObject.NULL)

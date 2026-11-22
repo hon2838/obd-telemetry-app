@@ -27,7 +27,7 @@ const vehiclesRoutes = require('./routes/vehicles')
 const authRoutes = require('./routes/auth')
 const exportRoutes = require('./routes/export')
 const { initSqliteStorage } = require('./sqlite_storage')
-const { calculateTripMetrics, knownSpeed, validGps, createTripMetricsAccumulator } = require('./trip_calculations')
+const { calculateTripMetrics, knownSpeed, knownGpsSpeed, validGps, createTripMetricsAccumulator } = require('./trip_calculations')
 
 // Read the expected API key from the environment at module load.
 // We deliberately do NOT provide a default: shipping a literal
@@ -1086,6 +1086,7 @@ if (fs.existsSync(USERS_PATH)) {
 }
 
 let devicesStore = []
+const deviceUploadPersistedAt = new Map()
 if (fs.existsSync(DEVICES_PATH)) {
   try {
     const loaded = JSON.parse(fs.readFileSync(DEVICES_PATH, 'utf8'))
@@ -1477,9 +1478,7 @@ const saveMaintenance = () => persist(MAINT_PATH, maintenanceStore);
 const { parseDtcCodes, getDtcInfo } = dtcRoutes;
 
 function getRecordSpeed(record) {
-  return record.speed !== null && record.speed !== undefined
-    ? record.speed
-    : (record.gpsSpeed || 0);
+  return knownSpeed(record) ?? 0;
 }
 
 
@@ -1907,24 +1906,67 @@ function cachedDrives(vehicleId, auth) {
   }
   return tripSummaryCache.get(key)
 }
-function latestCapture(vehicleId, auth) {
-  const key = `${authCacheScope(auth)}|${vehicleId || 'all'}|${telemetryRevision}`
-  if (!latestCaptureCache.has(key)) {
-    if (sqliteStorage) {
-      latestCaptureCache.set(key, sqliteStorage.getLatest(vehicleId, vehicleScope(auth)))
-    } else {
-      const records = filterRecordsByScope(telemetryDataStore, auth, vehicleId)
-      latestCaptureCache.set(key, records.reduce((latest, record) =>
-        !latest || Number(record.timestamp) > Number(latest.timestamp) ? record : latest, null))
+const MAX_FUTURE_CAPTURE_SKEW_MS = 5 * 60 * 1000
+function isMoreRecentRecord(candidate, current) {
+  if (!current) return true
+  const candidateTs = Number(candidate.timestamp)
+  const currentTs = Number(current.timestamp)
+  if (candidateTs !== currentTs) return candidateTs > currentTs
+  return (Number(candidate.ingestSeq) || 0) >= (Number(current.ingestSeq) || 0)
+}
+function selectPlausibleLatestFromRecords(records, maxTimestamp) {
+  let latestPlausible = null
+  let latestAny = null
+  let earliestFutureTs = Infinity
+  for (const record of records) {
+    const ts = Number(record.timestamp)
+    if (!Number.isFinite(ts)) continue
+    if (isMoreRecentRecord(record, latestAny)) {
+      latestAny = record
+    }
+    if (ts > maxTimestamp) {
+      if (ts < earliestFutureTs) earliestFutureTs = ts
+    } else if (ts > 0) {
+      if (isMoreRecentRecord(record, latestPlausible)) {
+        latestPlausible = record
+      }
     }
   }
-  return latestCaptureCache.get(key)
+  const validUntil = Number.isFinite(earliestFutureTs)
+    ? earliestFutureTs - MAX_FUTURE_CAPTURE_SKEW_MS
+    : Infinity
+  return {
+    record: latestPlausible || latestAny,
+    validUntil
+  }
+}
+function latestCapture(vehicleId, auth, now = Date.now()) {
+  const key = `${authCacheScope(auth)}|${vehicleId || 'all'}|${telemetryRevision}`
+  const cached = latestCaptureCache.get(key)
+  if (cached && now < cached.validUntil) {
+    return cached.record
+  }
+  const maxTimestamp = now + MAX_FUTURE_CAPTURE_SKEW_MS
+  let entry
+  if (sqliteStorage) {
+    const scope = vehicleScope(auth)
+    const record = sqliteStorage.getLatest(vehicleId, scope, maxTimestamp)
+    const earliestFuture = sqliteStorage.getEarliestFutureTimestamp(vehicleId, scope, maxTimestamp)
+    const validUntil = earliestFuture !== null ? earliestFuture - MAX_FUTURE_CAPTURE_SKEW_MS : Infinity
+    entry = { record, validUntil }
+  } else {
+    const records = filterRecordsByScope(telemetryDataStore, auth, vehicleId)
+    entry = selectPlausibleLatestFromRecords(records, maxTimestamp)
+  }
+  latestCaptureCache.set(key, entry)
+  return entry.record
 }
 
 const { getMaintenanceItems, getMaintenanceStatus } = maintenanceRoutes.createMaintenanceHelpers({
   fuelLogsStore,
   maintenanceStore,
-  filterRecordsByScope
+  filterRecordsByScope,
+  DEFAULT_VEHICLE_ID
 });
 
 
@@ -2051,7 +2093,8 @@ const telemetryRecordSchema = {
     latitude: { type: 'number' },
     longitude: { type: 'number' },
     altitude: { type: 'number' },
-    gpsSpeed: { type: 'number' },
+    gpsSpeed: { type: ['number', 'null'] },
+    gpsSpeedValid: { type: ['boolean', 'null'] },
     engineLoad: { type: ['number', 'null'] },
     throttlePos: { type: ['number', 'null'] },
     fuelLevel: { type: ['number', 'null'] },
@@ -2073,6 +2116,15 @@ const telemetryRecordSchema = {
     wifiSsid: { type: ['string', 'null'] },
     btConnected: { type: ['boolean', 'null'] }
   }
+}
+
+function normalizeGpsSpeed(record) {
+  const { gpsSpeed, gpsSpeedValid } = record;
+  // An optional GPS speed spike must not strand the event in the offline outbox.
+  if (gpsSpeed != null && (!Number.isFinite(gpsSpeed) || gpsSpeed < 0 || gpsSpeed > 500)) {
+    return { gpsSpeed: null, gpsSpeedValid: false };
+  }
+  return { gpsSpeed, ...(gpsSpeedValid !== undefined ? { gpsSpeedValid } : {}) };
 }
 
 // Batch POST endpoint to ingest JSON arrays and return commands
@@ -2143,7 +2195,7 @@ fastify.post('/api/telemetry/batch', {
         latitude: record.latitude,
         longitude: record.longitude,
         altitude: record.altitude,
-        gpsSpeed: record.gpsSpeed,
+        ...normalizeGpsSpeed(record),
         engineLoad: record.engineLoad,
         throttlePos: record.throttlePos,
         fuelLevel: record.fuelLevel,
@@ -2192,23 +2244,42 @@ fastify.post('/api/telemetry/batch', {
           : command
       );
       const commandQueueChanged = expiredAny || (!protocolV2 && commandsToSend.length > 0);
+      const authedDevice = request.auth?.type === 'device' && request.auth.device
+        ? devicesStore.find(d => d.id === request.auth.device.id)
+        : null;
+      const uploadTimestamp = accepted.length > 0 ? Date.now() : 0;
+      const lastPersistedUpload = authedDevice ? (deviceUploadPersistedAt.get(authedDevice.id) || 0) : 0;
+      const shouldPersistDevice = Boolean(
+        authedDevice &&
+        accepted.length > 0 &&
+        (!authedDevice.lastUploadAt || (uploadTimestamp - lastPersistedUpload >= 60_000))
+      );
+      const candidateDevices = shouldPersistDevice
+        ? devicesStore.map(d => (d.id === authedDevice.id
+          ? { ...d, lastSeenAt: uploadTimestamp, lastUploadAt: uploadTimestamp }
+          : d))
+        : null;
 
       // Legacy clients retain one-shot delivery. V2 clients get stable IDs
       // and commands remain pending until an explicit device acknowledgment.
-      // Legacy delivery and telemetry still commit together so a failed write
-      // cannot cause the command to be sent twice.
+      // Legacy delivery, device upload tracking, and telemetry commit together
+      // so a failed write cannot mark an upload as stored or lose a command.
       if (sqliteStorage) {
-        if (commandQueueChanged) {
-          runFileTransactionSync([[COMMANDS_QUEUE_PATH, remainingCommands]], {
+        const extraFiles = [];
+        if (commandQueueChanged) extraFiles.push([COMMANDS_QUEUE_PATH, remainingCommands]);
+        if (shouldPersistDevice) extraFiles.push([DEVICES_PATH, candidateDevices]);
+        if (extraFiles.length > 0) {
+          runFileTransactionSync(extraFiles, {
             type: 'append', records: accepted
           });
         } else {
           sqliteStorage.appendBatch(accepted);
         }
-      } else if (accepted.length > 0 || commandQueueChanged) {
+      } else if (accepted.length > 0 || commandQueueChanged || shouldPersistDevice) {
         const candidate = telemetryDataStore.concat(accepted);
         const ingestEntries = [[DB_PATH, candidate]];
         if (commandQueueChanged) ingestEntries.push([COMMANDS_QUEUE_PATH, remainingCommands]);
+        if (shouldPersistDevice) ingestEntries.push([DEVICES_PATH, candidateDevices]);
         runFileTransactionSync(ingestEntries);
       }
       if (!sqliteStorage) {
@@ -2218,6 +2289,13 @@ fastify.post('/api/telemetry/batch', {
           if (key) telemetryEventKeySet.add(key);
         }
         updateTelemetrySequenceIndexAfterAppend(accepted);
+      }
+      if (authedDevice && accepted.length > 0) {
+        authedDevice.lastSeenAt = uploadTimestamp;
+        authedDevice.lastUploadAt = uploadTimestamp;
+        if (shouldPersistDevice) {
+          deviceUploadPersistedAt.set(authedDevice.id, uploadTimestamp);
+        }
       }
       nextIngestSeq += accepted.length;
       const affectedVehicles = new Set(accepted.map(record => record.vehicleId || DEFAULT_VEHICLE_ID));

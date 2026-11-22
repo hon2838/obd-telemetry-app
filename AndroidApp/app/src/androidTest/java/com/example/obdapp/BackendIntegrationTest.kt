@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,29 +17,29 @@ class BackendIntegrationTest {
     private val isolatedServerUrl = "http://10.0.2.2:3333"
 
     @Test
-    fun testEndToEndIngestOfIatAndMap() = runBlocking {
+    fun uploadsQueuedTelemetryAfterReconnectDespiteInvalidGpsSpeed() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = AppDatabase.getDatabase(context)
         val dao = db.telemetryDao()
 
-        // 1. Configure test backend target and credentials
-        saveApiBaseUrl(context, isolatedServerUrl)
+        // Start with an unreachable endpoint on the emulator host.
+        saveApiBaseUrl(context, "http://10.0.2.2:3334")
         saveApiKey(context, testApiKey)
         saveDeviceToken(context, null)
 
-        // 2. Insert test telemetry record with discrete IAT and MAP into Room v11
         val eventId = "e2e-iat-map-${System.currentTimeMillis()}"
         val record = TelemetryEntity(
             timestamp = System.currentTimeMillis(),
             eventId = eventId,
             vehicleId = "default",
             rpm = 2400,
-            speed = 65,
+            speed = 0,
             coolantTemp = 91,
             latitude = 3.1415,
             longitude = 101.6869,
             altitude = 45.0,
-            gpsSpeed = 65.0f,
+            gpsSpeed = 0.0f,
+            gpsSpeedValid = true,
             engineLoad = 35,
             throttlePos = 18,
             fuelLevel = 75,
@@ -48,27 +49,42 @@ class BackendIntegrationTest {
             map = 106,
             synced = false
         )
+        val spike = record.copy(
+            eventId = "$eventId-spike",
+            timestamp = record.timestamp - 1000,
+            speed = 65,
+            gpsSpeed = 900.0f
+        )
+        dao.insert(spike)
         dao.insert(record)
 
-        // Verify inserted locally as unsynced
-        val unsyncedBefore = dao.getUnsyncedRecordsForVehicle("default")
-        assertTrue("Record must exist unsynced before upload", unsyncedBefore.any { it.eventId == eventId })
+        val offline = OutboxUploader.drainOutbox(context)
+        assertTrue("Unreachable backend should report a network failure", offline.hadNetworkFailures)
+        val queuedIds = dao.getUnsyncedRecordsForVehicle("default").map { it.eventId }
+        assertTrue(queuedIds.containsAll(listOf(spike.eventId, record.eventId)))
 
-        // 3. Trigger outbox upload using real app OutboxUploader
+        saveApiBaseUrl(context, isolatedServerUrl)
         val drainReport = OutboxUploader.drainOutbox(context)
-        assertTrue("Drain outbox should report success: $drainReport", drainReport.hadSuccess)
+        assertEquals("Both records should drain on reconnect: $drainReport", 2, drainReport.totalAckedTelemetry)
 
-        // 4. Verify locally marked synced = true
         val unsyncedAfter = dao.getUnsyncedRecordsForVehicle("default")
-        assertFalse("Record must be marked synced after upload", unsyncedAfter.any { it.eventId == eventId })
+        assertFalse(unsyncedAfter.any { it.eventId == spike.eventId || it.eventId == record.eventId })
 
-        // 5. Query the isolated backend directly from the app to verify it persisted discrete IAT and MAP
-        val latestRes = HttpTransport.getJson("$isolatedServerUrl/api/telemetry/latest?vehicle=default", context)
-        assertTrue("Backend query must succeed: ${latestRes.statusCode} ${latestRes.body}", latestRes.isSuccess)
+        val historyUrl = "$isolatedServerUrl/api/telemetry/history?vehicle=default" +
+            "&start=${spike.timestamp}&end=${record.timestamp}"
+        val history = HttpTransport.getJson(historyUrl, context)
+        assertTrue("Backend query must succeed: ${history.statusCode} ${history.body}", history.isSuccess)
+        val rows = JSONArray(history.body)
+        val byId = (0 until rows.length()).map(rows::getJSONObject).associateBy { it.getString("eventId") }
+        val acceptedSpike: JSONObject = byId.getValue(spike.eventId)
+        assertEquals(65, acceptedSpike.getInt("speed"))
+        assertTrue(acceptedSpike.isNull("gpsSpeed"))
+        assertFalse(acceptedSpike.getBoolean("gpsSpeedValid"))
 
-        val json = JSONObject(latestRes.body)
-        assertEquals("Backend must return the uploaded eventId", eventId, json.optString("eventId"))
-        assertEquals("Backend must return discrete IAT", 41, json.optInt("iat"))
-        assertEquals("Backend must return discrete MAP", 106, json.optInt("map"))
+        val stationary = byId.getValue(record.eventId)
+        assertEquals(0, stationary.getInt("gpsSpeed"))
+        assertTrue(stationary.getBoolean("gpsSpeedValid"))
+        assertEquals("Backend must return discrete IAT", 41, stationary.getInt("iat"))
+        assertEquals("Backend must return discrete MAP", 106, stationary.getInt("map"))
     }
 }

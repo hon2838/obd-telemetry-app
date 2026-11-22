@@ -11,6 +11,7 @@ import PageHeader from '../components/PageHeader';
 import DataFreshness from '../components/DataFreshness';
 import MetricSummary from '../components/MetricSummary';
 import EmptyState from '../components/EmptyState';
+import { getUpcomingMaintenanceLabels, MaintenanceStatus } from '../utils/maintenance';
 
 interface DriveSummary {
   id: string | number;
@@ -41,17 +42,6 @@ interface LatestTelemetry {
   coolantTemp?: number | null;
   voltage?: number | null;
   fuelLevel?: number | null;
-}
-
-interface MaintenanceStatus {
-  okCount: number;
-  dueSoonCount: number;
-  overdueCount: number;
-  nextUpcoming?: {
-    name: string;
-    kmRemaining: number | null;
-    daysRemaining: number | null;
-  } | null;
 }
 
 export function getTripEconomyDisplay(summary?: DriveSummary['summary'] | null): {
@@ -103,71 +93,176 @@ export function getTripEconomyDisplay(summary?: DriveSummary['summary'] | null):
 export default function OverviewPage() {
   const { vehicles, activeVehicleId, activeVehicle, buildUrl, selectVehicle } = useVehicle();
   const [drives, setDrives] = useState<DriveSummary[]>([]);
+  const [drivesLoading, setDrivesLoading] = useState(true);
+  const [drivesLoaded, setDrivesLoaded] = useState(false);
+  const [drivesError, setDrivesError] = useState('');
+  const [drivesStale, setDrivesStale] = useState(false);
+
   const [latest, setLatest] = useState<LatestTelemetry | null>(null);
+  const [latestLoading, setLatestLoading] = useState(true);
+  const [latestLoaded, setLatestLoaded] = useState(false);
+  const [latestError, setLatestError] = useState('');
+  const [latestStale, setLatestStale] = useState(false);
+
   const [maintenance, setMaintenance] = useState<MaintenanceStatus | null>(null);
+  const [maintLoading, setMaintLoading] = useState(true);
+  const [maintLoaded, setMaintLoaded] = useState(false);
+  const [maintError, setMaintError] = useState('');
+  const [maintStale, setMaintStale] = useState(false);
+
   const [connectionOk, setConnectionOk] = useState(true);
-  const [loading, setLoading] = useState(true);
 
   const activeVehicleIdRef = useRef(activeVehicleId);
-  useEffect(() => {
-    activeVehicleIdRef.current = activeVehicleId;
-  }, [activeVehicleId]);
+  activeVehicleIdRef.current = activeVehicleId;
+  const vehicleGenerationRef = useRef(0);
+  const drivesReqIdRef = useRef(0);
+  const latestReqIdRef = useRef(0);
+  const maintReqIdRef = useRef(0);
+
+  const drivesLoadedRef = useRef(false);
+  drivesLoadedRef.current = drivesLoaded;
+  const latestLoadedRef = useRef(false);
+  latestLoadedRef.current = latestLoaded;
+  const maintLoadedRef = useRef(false);
+  maintLoadedRef.current = maintLoaded;
 
   // Reset scope state when vehicle context changes to prevent showing obsolete vehicle data
   useEffect(() => {
+    const singleVehicle = activeVehicleId !== 'all';
+    vehicleGenerationRef.current++;
+    drivesReqIdRef.current++;
+    latestReqIdRef.current++;
+    maintReqIdRef.current++;
     setDrives([]);
+    setDrivesLoading(true);
+    setDrivesLoaded(false);
+    setDrivesError('');
+    setDrivesStale(false);
     setLatest(null);
+    setLatestLoading(singleVehicle);
+    setLatestLoaded(false);
+    setLatestError('');
+    setLatestStale(false);
     setMaintenance(null);
-    setLoading(true);
+    setMaintLoading(singleVehicle);
+    setMaintLoaded(false);
+    setMaintError('');
+    setMaintStale(false);
+    setConnectionOk(true);
   }, [activeVehicleId]);
 
   const isFleetView = activeVehicleId === 'all';
 
-  const fetchOverviewData = async (signal?: AbortSignal) => {
+  const runScopedFetch = async (options: {
+    path: string;
+    label: string;
+    signal?: AbortSignal;
+    reqIdRef: React.MutableRefObject<number>;
+    loadedRef: React.MutableRefObject<boolean>;
+    setLoading: React.Dispatch<React.SetStateAction<boolean>>;
+    setLoaded: React.Dispatch<React.SetStateAction<boolean>>;
+    setError: React.Dispatch<React.SetStateAction<string>>;
+    setStale: React.Dispatch<React.SetStateAction<boolean>>;
+    onSuccess: (data: any) => void;
+    onError?: () => void;
+  }) => {
     const reqVehicle = activeVehicleId;
-    const isFleet = reqVehicle === 'all';
+    const reqGen = vehicleGenerationRef.current;
+    const reqId = ++options.reqIdRef.current;
+    const isCurrent = () =>
+      !options.signal?.aborted &&
+      activeVehicleIdRef.current === reqVehicle &&
+      vehicleGenerationRef.current === reqGen &&
+      options.reqIdRef.current === reqId;
+
+    if (!options.loadedRef.current) {
+      options.setLoading(true);
+    }
 
     try {
-      const drivesPromise = apiFetch(buildUrl('/api/drives'), { signal });
-      const latestPromise = isFleet
-        ? Promise.resolve(null)
-        : apiFetch(buildUrl('/api/telemetry/latest'), { signal });
-      const maintPromise = isFleet
-        ? Promise.resolve(null)
-        : apiFetch(buildUrl('/api/maintenance/status'), { signal });
-
-      const [drivesRes, latestRes, maintRes] = await Promise.all([
-        drivesPromise,
-        latestPromise,
-        maintPromise
-      ]);
-
-      if (signal?.aborted || reqVehicle !== activeVehicleIdRef.current) return;
-      if (!drivesRes.ok) {
-        throw new Error(`Drives HTTP ${drivesRes.status}`);
+      const res = await apiFetch(buildUrl(options.path), { signal: options.signal });
+      if (!res.ok) {
+        throw new Error(`${options.label} HTTP ${res.status}`);
       }
-      if (latestRes && !latestRes.ok) {
-        throw new Error(`Telemetry latest HTTP ${latestRes.status}`);
-      }
-
-      const drivesData = await drivesRes.json();
-      const latestData = latestRes ? await latestRes.json() : null;
-      const maintData = maintRes && maintRes.ok ? await maintRes.json() : null;
-
-      if (signal?.aborted || reqVehicle !== activeVehicleIdRef.current) return;
-      setDrives(Array.isArray(drivesData) ? drivesData : []);
-      setLatest(latestData);
-      setMaintenance(maintData);
-      setConnectionOk(true);
+      const data = await res.json();
+      if (!isCurrent()) return;
+      options.onSuccess(data);
+      options.setLoaded(true);
+      options.setError('');
+      options.setStale(false);
     } catch (err) {
-      if (!signal?.aborted && reqVehicle === activeVehicleIdRef.current && !isAbortError(err)) {
-        setConnectionOk(false);
-        throw err;
+      if (isCurrent() && !isAbortError(err)) {
+        const message = err instanceof Error ? err.message : `Unable to load ${options.label.toLowerCase()}`;
+        options.setError(message);
+        if (options.loadedRef.current) {
+          options.setStale(true);
+        }
+        options.onError?.();
       }
+      throw err;
     } finally {
-      if (!signal?.aborted && reqVehicle === activeVehicleIdRef.current) {
-        setLoading(false);
+      if (isCurrent()) {
+        options.setLoading(false);
       }
+    }
+  };
+
+  const fetchDrives = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/drives',
+    label: 'Drives',
+    signal,
+    reqIdRef: drivesReqIdRef,
+    loadedRef: drivesLoadedRef,
+    setLoading: setDrivesLoading,
+    setLoaded: setDrivesLoaded,
+    setError: setDrivesError,
+    setStale: setDrivesStale,
+    onSuccess: (data) => setDrives(Array.isArray(data) ? data : []),
+  });
+
+  const fetchLatest = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/telemetry/latest',
+    label: 'Telemetry latest',
+    signal,
+    reqIdRef: latestReqIdRef,
+    loadedRef: latestLoadedRef,
+    setLoading: setLatestLoading,
+    setLoaded: setLatestLoaded,
+    setError: setLatestError,
+    setStale: setLatestStale,
+    onSuccess: (data) => {
+      setLatest(data);
+      setConnectionOk(true);
+    },
+    onError: () => setConnectionOk(false),
+  });
+
+  const fetchMaintenance = (signal?: AbortSignal) => runScopedFetch({
+    path: '/api/maintenance/status',
+    label: 'Maintenance status',
+    signal,
+    reqIdRef: maintReqIdRef,
+    loadedRef: maintLoadedRef,
+    setLoading: setMaintLoading,
+    setLoaded: setMaintLoaded,
+    setError: setMaintError,
+    setStale: setMaintStale,
+    onSuccess: (data) => setMaintenance(data || null),
+  });
+
+  const fetchOverviewData = async (signal?: AbortSignal) => {
+    const isFleet = activeVehicleId === 'all';
+    const [drivesResult, latestResult] = await Promise.allSettled([
+      fetchDrives(signal),
+      isFleet ? Promise.resolve() : fetchLatest(signal),
+      isFleet ? Promise.resolve() : fetchMaintenance(signal),
+    ]);
+
+    if (drivesResult.status === 'rejected') {
+      throw drivesResult.reason;
+    }
+    if (!isFleet && latestResult.status === 'rejected') {
+      throw latestResult.reason;
     }
   };
 
@@ -175,6 +270,19 @@ export default function OverviewPage() {
 
   // Derive today's statistics
   const todayStats = useMemo(() => {
+    if (!drivesLoaded) {
+      return {
+        todayCount: 0,
+        todayDistanceDisplay: '—',
+        lastTripEco: {
+          value: '—',
+          label: drivesError ? 'Unavailable' : drivesLoading ? 'Loading recent trips…' : 'Estimate unavailable',
+          isLegacy: false,
+          numericValue: null
+        }
+      };
+    }
+
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     const todayTs = startOfToday.getTime();
@@ -192,7 +300,7 @@ export default function OverviewPage() {
 
     let todayDistanceDisplay: string;
     if (todayDrives.length === 0) {
-      todayDistanceDisplay = loading ? '—' : connectionOk ? '0.0' : '—';
+      todayDistanceDisplay = '0.0';
     } else if (hasValidDistance) {
       todayDistanceDisplay = totalKm.toFixed(1);
     } else {
@@ -208,10 +316,40 @@ export default function OverviewPage() {
       todayDistanceDisplay,
       lastTripEco
     };
-  }, [drives, loading, connectionOk]);
+  }, [drives, drivesLoaded, drivesLoading, drivesError]);
 
   const recentDrives = useMemo(() => drives.slice(0, 5), [drives]);
+  const upcomingMaintenanceLabels = getUpcomingMaintenanceLabels(maintenance);
   const currentVehicleName = activeVehicle?.name || (vehicles.length > 0 ? vehicles[0].name : 'Vehicle');
+
+  const renderPanelAlert = (message: string, stale: boolean, onRetry: () => void) => (
+    <div
+      role="alert"
+      style={{
+        padding: '0.7rem 0.9rem',
+        borderRadius: 'var(--radius-sm)',
+        background: stale ? 'var(--accent-amber-bg)' : 'var(--accent-red-bg)',
+        border: `1px solid ${stale ? 'var(--accent-amber)' : 'var(--accent-red)'}`,
+        color: stale ? 'var(--accent-amber)' : 'var(--accent-red)',
+        fontSize: '0.8rem',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '0.75rem',
+        flexWrap: 'wrap'
+      }}
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        className="btn-secondary"
+        onClick={onRetry}
+        style={{ padding: '0.28rem 0.6rem', fontSize: '0.76rem' }}
+      >
+        Retry
+      </button>
+    </div>
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
@@ -232,7 +370,7 @@ export default function OverviewPage() {
       {/* Freshness Status Banner (Only for single vehicle - fleet does not present one car as fleet state) */}
       {!isFleetView && (
         <DataFreshness
-          connectionOk={connectionOk}
+          connectionOk={!latestError && connectionOk}
           timestamp={latest?.timestamp ?? null}
           receivedAt={latest?.receivedAt}
           vehicleName={currentVehicleName}
@@ -255,7 +393,7 @@ export default function OverviewPage() {
 
         <MetricSummary
           label="Trips recorded today"
-          value={loading ? '—' : todayStats.todayCount}
+          value={!drivesLoaded ? '—' : todayStats.todayCount}
           icon={<Calendar size={16} />}
           subtext="View trips for detailed route"
         />
@@ -269,44 +407,66 @@ export default function OverviewPage() {
         />
 
         {/* Real maintenance reminders only - no invented green Nominal/active DTC metrics */}
-        {!isFleetView && maintenance && (maintenance.okCount + maintenance.dueSoonCount + maintenance.overdueCount > 0) && (
+        {!isFleetView && ((maintLoaded && maintenance && ((maintenance.okCount + maintenance.dueSoonCount + maintenance.overdueCount + (maintenance.unknownCount || 0)) > 0)) || Boolean(maintError)) && (
         <MetricSummary
           label="Maintenance reminders"
           value={
-            maintenance?.overdueCount && maintenance.overdueCount > 0
+            !maintLoaded && maintError
+              ? 'Unavailable'
+              : maintenance?.overdueCount && maintenance.overdueCount > 0
               ? `${maintenance.overdueCount} Overdue`
               : maintenance?.dueSoonCount && maintenance.dueSoonCount > 0
               ? `${maintenance.dueSoonCount} Due soon`
-              : maintenance?.nextUpcoming
+              : upcomingMaintenanceLabels.length > 0
               ? 'Upcoming'
-              : 'Up to date'
+              : maintenance?.okCount && maintenance.okCount > 0
+              ? 'Up to date'
+              : 'Needs mileage'
           }
           icon={<Wrench size={16} color={
-            maintenance?.overdueCount && maintenance.overdueCount > 0
+            !maintLoaded && maintError
+              ? 'var(--accent-red)'
+              : maintenance?.overdueCount && maintenance.overdueCount > 0
               ? 'var(--accent-red)'
               : maintenance?.dueSoonCount && maintenance.dueSoonCount > 0
               ? 'var(--accent-amber)'
               : 'var(--accent-cyan)'
           } />}
           valueColor={
-            maintenance?.overdueCount && maintenance.overdueCount > 0
+            !maintLoaded && maintError
+              ? 'var(--accent-red)'
+              : maintenance?.overdueCount && maintenance.overdueCount > 0
               ? 'var(--accent-red)'
               : maintenance?.dueSoonCount && maintenance.dueSoonCount > 0
               ? 'var(--accent-amber)'
               : undefined
           }
           subtext={
-            maintenance?.nextUpcoming
-              ? `Next: ${maintenance.nextUpcoming.name}${
-                  typeof maintenance.nextUpcoming.kmRemaining === 'number'
-                    ? ` (${maintenance.nextUpcoming.kmRemaining.toLocaleString()} km)`
-                    : typeof maintenance.nextUpcoming.daysRemaining === 'number'
-                    ? ` (${maintenance.nextUpcoming.daysRemaining} days)`
-                    : ''
-                }`
-              : maintenance?.okCount && maintenance.okCount > 0
-              ? `${maintenance.okCount} schedules tracked`
-              : 'No maintenance schedules configured'
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div>
+                {!maintLoaded && maintError
+                  ? `Could not load maintenance (${maintError})`
+                  : maintError && maintStale
+                  ? `Showing last loaded status (stale): ${maintError}`
+                  : upcomingMaintenanceLabels.length > 0
+                  ? upcomingMaintenanceLabels.map(label => <div key={label}>{label}</div>)
+                  : maintenance?.okCount && maintenance.okCount > 0
+                  ? `${maintenance.okCount} schedules tracked`
+                  : (maintenance?.unknownCount || 0) > 0
+                  ? `${maintenance?.unknownCount} awaiting odometer`
+                  : 'No maintenance schedules configured'}
+              </div>
+              {maintError && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => { void fetchMaintenance().catch(() => undefined); }}
+                  style={{ padding: '0.18rem 0.5rem', fontSize: '0.72rem' }}
+                >
+                  Retry
+                </button>
+              )}
+            </div>
           }
         />
         )}
@@ -329,7 +489,23 @@ export default function OverviewPage() {
             </Link>
           </div>
 
-          {recentDrives.length === 0 ? (
+          {drivesLoaded && drivesStale && drivesError && renderPanelAlert(
+            `Showing last loaded journeys (stale): ${drivesError}`,
+            true,
+            () => { void fetchDrives().catch(() => undefined); }
+          )}
+
+          {!drivesLoaded && drivesError ? (
+            renderPanelAlert(
+              `Could not load recent journeys: ${drivesError}`,
+              false,
+              () => { void fetchDrives().catch(() => undefined); }
+            )
+          ) : !drivesLoaded ? (
+            <div style={{ padding: '1.5rem 0.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Loading recent journeys…
+            </div>
+          ) : recentDrives.length === 0 ? (
             <EmptyState
               icon={<Route size={28} />}
               title="No journeys recorded yet"
@@ -446,8 +622,24 @@ export default function OverviewPage() {
             <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: 0 }}>
               {latest?.timestamp
                 ? `Snapshot from ${new Date(latest.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                : !latestLoaded && latestError
+                ? 'Unable to load latest snapshot'
+                : !latestLoaded && latestLoading
+                ? 'Loading latest readings…'
                 : 'Awaiting initial telemetry readings'}
             </p>
+
+            {latestLoaded && latestStale && latestError && renderPanelAlert(
+              `Showing last loaded readings (stale): ${latestError}`,
+              true,
+              () => { void fetchLatest().catch(() => undefined); }
+            )}
+
+            {!latestLoaded && latestError && renderPanelAlert(
+              `Could not load latest telemetry: ${latestError}`,
+              false,
+              () => { void fetchLatest().catch(() => undefined); }
+            )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', padding: '0.55rem 0', borderBottom: '1px solid var(--border)', fontSize: '0.85rem' }}>

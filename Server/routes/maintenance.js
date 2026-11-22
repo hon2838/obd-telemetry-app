@@ -1,47 +1,85 @@
 // Maintenance tracking and service status routes plugin
 const crypto = require('crypto');
+const MILLIS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function getMaxOdometerForVehicle(logs) {
+  let maxOdo = null;
+  for (const log of logs) {
+    if (log?.odometer === null || log?.odometer === undefined) continue;
+    const odo = Number(log.odometer);
+    if (!Number.isFinite(odo) || odo < 0) continue;
+    if (maxOdo === null || odo > maxOdo) {
+      maxOdo = odo;
+    }
+  }
+  return maxOdo;
+}
 
 function createMaintenanceHelpers(options) {
   const { fuelLogsStore, maintenanceStore, filterRecordsByScope } = options;
 
   function getMaintenanceItems(vehicleId = null, auth = null) {
+    const defaultVehicleId = options.DEFAULT_VEHICLE_ID || 'default';
     const scopedLogs = filterRecordsByScope(fuelLogsStore, auth, vehicleId);
-    const sortedLogs = [...scopedLogs].sort((a, b) => b.odometer - a.odometer);
-    const currentOdometer = sortedLogs.length > 0 ? sortedLogs[0].odometer : 0;
+    const maxOdometerByVehicle = new Map();
+    for (const log of scopedLogs) {
+      if (log?.odometer === null || log?.odometer === undefined) continue;
+      const odo = Number(log.odometer);
+      if (!Number.isFinite(odo) || odo < 0) continue;
+      const vid = log.vehicleId || defaultVehicleId;
+      const prev = maxOdometerByVehicle.get(vid);
+      if (prev === undefined || odo > prev) {
+        maxOdometerByVehicle.set(vid, odo);
+      }
+    }
 
+    const now = Date.now();
     return filterRecordsByScope(maintenanceStore, auth, vehicleId).map(item => {
-      const kmSinceService = item.lastServiceOdo !== null && item.lastServiceOdo !== undefined
-        ? Math.max(0, currentOdometer - item.lastServiceOdo)
-        : 0;
+      const vid = item.vehicleId || defaultVehicleId;
+      const currentOdometer = maxOdometerByVehicle.has(vid) ? maxOdometerByVehicle.get(vid) : null;
+      const hasLastServiceOdo = item.lastServiceOdo !== null && item.lastServiceOdo !== undefined && Number.isFinite(Number(item.lastServiceOdo));
+      const kmSinceService = currentOdometer !== null && hasLastServiceOdo
+        ? Math.max(0, currentOdometer - Number(item.lastServiceOdo))
+        : null;
 
-      const daysSinceService = item.lastServiceDate !== null && item.lastServiceDate !== undefined
-        ? Math.max(0, (Date.now() - item.lastServiceDate) / (1000 * 60 * 60 * 24))
-        : 0;
+      const hasLastServiceDate = item.lastServiceDate !== null && item.lastServiceDate !== undefined && Number.isFinite(Number(item.lastServiceDate));
+      const daysSinceService = hasLastServiceDate
+        ? Math.max(0, (now - Number(item.lastServiceDate)) / MILLIS_PER_DAY)
+        : null;
 
-      let kmUntilDue = null;
-      if (item.intervalKm) {
-        kmUntilDue = item.intervalKm - kmSinceService;
-      }
+      const intervalKm = item.intervalKm !== null && item.intervalKm !== undefined && Number(item.intervalKm) > 0
+        ? Number(item.intervalKm)
+        : null;
+      const kmUntilDue = intervalKm !== null && kmSinceService !== null
+        ? intervalKm - kmSinceService
+        : null;
 
-      let daysUntilDue = null;
-      if (item.intervalDays) {
-        daysUntilDue = item.intervalDays - daysSinceService;
-      }
+      const intervalMs = Number(item.intervalDays) * MILLIS_PER_DAY;
+      const deadline = Number(item.lastServiceDate) + intervalMs;
+      const dueAt = hasLastServiceDate && intervalMs > 0 && Number.isFinite(deadline) ? deadline : null;
+      const timeUntilDueMs = dueAt !== null ? dueAt - now : null;
 
-      let status = 'ok';
-      if ((kmUntilDue !== null && kmUntilDue <= 0) || (daysUntilDue !== null && daysUntilDue <= 0)) {
+      let status = 'unknown';
+      if ((kmUntilDue !== null && kmUntilDue <= 0) || (timeUntilDueMs !== null && timeUntilDueMs <= 0)) {
         status = 'overdue';
-      } else if ((kmUntilDue !== null && kmUntilDue <= item.intervalKm * 0.1) || (daysUntilDue !== null && daysUntilDue <= item.intervalDays * 0.1)) {
+      } else if (
+        (kmUntilDue !== null && intervalKm !== null && kmUntilDue <= intervalKm * 0.1) ||
+        (timeUntilDueMs !== null && timeUntilDueMs <= intervalMs * 0.1)
+      ) {
         status = 'due_soon';
+      } else if (kmUntilDue !== null || timeUntilDueMs !== null) {
+        status = 'ok';
       }
 
       return {
         ...item,
-        currentOdometer: parseFloat(currentOdometer.toFixed(1)),
-        kmSinceService: parseFloat(kmSinceService.toFixed(1)),
-        daysSinceService: Math.round(daysSinceService),
-        kmUntilDue: kmUntilDue !== null ? parseFloat(kmUntilDue.toFixed(1)) : null,
-        daysUntilDue: daysUntilDue !== null ? Math.round(daysUntilDue) : null,
+        currentOdometer: currentOdometer !== null ? parseFloat(currentOdometer.toFixed(1)) : null,
+        kmSinceService: kmSinceService !== null ? parseFloat(kmSinceService.toFixed(1)) : null,
+        daysSinceService: daysSinceService !== null ? Math.round(daysSinceService) : null,
+        kmUntilDue,
+        dueAt,
+        timeUntilDueMs,
+        daysUntilDue: timeUntilDueMs !== null ? Math.ceil(timeUntilDueMs / MILLIS_PER_DAY) : null,
         status
       };
     });
@@ -51,25 +89,49 @@ function createMaintenanceHelpers(options) {
     let okCount = 0;
     let dueSoonCount = 0;
     let overdueCount = 0;
-    let nextUpcoming = null;
-    let minKmRemaining = Infinity;
+    let unknownCount = 0;
+    let nextByDate = null;
+    let nextByMileage = null;
 
     items.forEach(item => {
       if (item.status === 'overdue') overdueCount++;
       else if (item.status === 'due_soon') dueSoonCount++;
+      else if (item.status === 'unknown') unknownCount++;
       else okCount++;
 
-      if (item.kmUntilDue !== null && item.kmUntilDue > 0 && item.kmUntilDue < minKmRemaining) {
-        minKmRemaining = item.kmUntilDue;
-        nextUpcoming = {
-          name: item.name,
-          kmRemaining: item.kmUntilDue,
-          daysRemaining: item.daysUntilDue
-        };
+      if (item.status === 'overdue') return;
+
+      if (item.timeUntilDueMs > 0 && (!nextByDate || item.dueAt < nextByDate.dueAt)) {
+        nextByDate = item;
+      }
+      if (item.kmUntilDue > 0 && (!nextByMileage || item.kmUntilDue < nextByMileage.kmUntilDue)) {
+        nextByMileage = item;
       }
     });
 
-    return { okCount, dueSoonCount, overdueCount, nextUpcoming };
+    // The single legacy reminder uses the dated item when one is available.
+    // Current clients can show both independent rankings.
+    const legacyUpcoming = nextByDate || nextByMileage;
+    return {
+      okCount,
+      dueSoonCount,
+      overdueCount,
+      unknownCount,
+      nextUpcoming: legacyUpcoming && {
+        name: legacyUpcoming.name,
+        kmRemaining: legacyUpcoming.kmUntilDue,
+        daysRemaining: legacyUpcoming.daysUntilDue
+      },
+      nextUpcomingByDate: nextByDate && {
+        name: nextByDate.name,
+        dueAt: nextByDate.dueAt,
+        timeRemainingMs: nextByDate.timeUntilDueMs
+      },
+      nextUpcomingByMileage: nextByMileage && {
+        name: nextByMileage.name,
+        kmRemaining: nextByMileage.kmUntilDue
+      }
+    };
   }
 
   return { getMaintenanceItems, getMaintenanceStatus };
@@ -98,7 +160,8 @@ async function maintenanceRoutes(fastify, options) {
   const { getMaintenanceItems, getMaintenanceStatus } = createMaintenanceHelpers({
     fuelLogsStore,
     maintenanceStore,
-    filterRecordsByScope
+    filterRecordsByScope,
+    DEFAULT_VEHICLE_ID
   });
 
   // GET all maintenance items with status
@@ -135,7 +198,7 @@ async function maintenanceRoutes(fastify, options) {
         const normalized = itemsToAdd.map((item, index) => {
           const vid = item.vehicleId || (auth?.type === 'device' ? auth.vehicleId : DEFAULT_VEHICLE_ID);
           const vehicleLogs = filterByVehicle(fuelLogsStore, vid);
-          const currentOdometer = vehicleLogs.length ? Math.max(...vehicleLogs.map(log => Number(log.odometer) || 0)) : 0;
+          const currentOdometer = getMaxOdometerForVehicle(vehicleLogs);
           return {
             id: item.id || `${Date.now()}-${index}-${crypto.randomBytes(4).toString('hex')}`,
             vehicleId: vid,
@@ -181,10 +244,7 @@ async function maintenanceRoutes(fastify, options) {
         const item = candidate[index];
         if (body.markServiced) {
           const vehicleLogs = filterByVehicle(fuelLogsStore, item.vehicleId || DEFAULT_VEHICLE_ID);
-          const currentOdometer = vehicleLogs.length
-            ? Math.max(...vehicleLogs.map(log => Number(log.odometer) || 0))
-            : 0;
-          item.lastServiceOdo = currentOdometer;
+          item.lastServiceOdo = getMaxOdometerForVehicle(vehicleLogs);
           item.lastServiceDate = Date.now();
         } else {
           if (body.name !== undefined) item.name = body.name;

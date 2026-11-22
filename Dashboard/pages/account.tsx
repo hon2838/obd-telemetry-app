@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
-import { apiFetch, applyAuthResponse } from '../api';
+import { apiFetch, applyAuthResponse, isAbortError } from '../api';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import PageHeader from '../components/PageHeader';
@@ -41,31 +41,63 @@ export default function AccountSecurityPage() {
 
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(true);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [devicesStale, setDevicesStale] = useState(false);
+  const devicesRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const devicesAbortRef = useRef<AbortController | null>(null);
 
-  const fetchProfileAndDevices = async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      devicesAbortRef.current?.abort();
+    };
+  }, []);
+
+  const fetchProfileAndDevices = useCallback(async () => {
+    const requestId = ++devicesRequestIdRef.current;
+    devicesAbortRef.current?.abort();
+    const controller = new AbortController();
+    devicesAbortRef.current = controller;
+
+    setDevicesLoading(true);
     try {
-      setDevicesLoading(true);
       const currentProfile = profile || await refreshProfile();
+      if (!mountedRef.current || requestId !== devicesRequestIdRef.current) return;
       if (currentProfile) {
         setMustChangePassword(!!currentProfile.mustChangePassword);
         if (currentProfile.username) setUsername(currentProfile.username);
       }
-      const devRes = await apiFetch('/api/devices').catch(() => null);
-      if (devRes && devRes.ok) {
-        const devData = await devRes.json();
-        setDevices(Array.isArray(devData) ? devData : []);
+
+      const devRes = await apiFetch('/api/devices', { signal: controller.signal });
+      if (!devRes.ok) {
+        const body = await devRes.json().catch(() => ({}));
+        throw new Error(body.error || `Failed to load authorized devices (HTTP ${devRes.status})`);
       }
+      const devData = await devRes.json();
+      if (!mountedRef.current || requestId !== devicesRequestIdRef.current || controller.signal.aborted) return;
+      setDevices(Array.isArray(devData) ? devData : []);
+      setDevicesLoaded(true);
+      setDevicesError(null);
+      setDevicesStale(false);
     } catch (err) {
-      console.error('Error loading account data:', err);
+      if (!mountedRef.current || requestId !== devicesRequestIdRef.current || isAbortError(err)) return;
+      const message = err instanceof Error ? err.message : 'Unable to load authorized devices';
+      setDevicesError(message);
+      setDevicesStale(prev => prev || devicesLoaded);
     } finally {
-      setDevicesLoading(false);
+      if (mountedRef.current && requestId === devicesRequestIdRef.current && !controller.signal.aborted) {
+        setDevicesLoading(false);
+      }
     }
-  };
+  }, [profile, refreshProfile, devicesLoaded]);
 
   useEffect(() => {
     fetchProfileAndDevices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile?.id]);
+  }, [profile?.id, profile?.mustChangePassword]);
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,6 +138,7 @@ export default function AccountSecurityPage() {
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      void fetchProfileAndDevices();
     } catch (err: any) {
       setPwdError(err.message || 'Error updating password');
     } finally {
@@ -271,10 +304,11 @@ export default function AccountSecurityPage() {
 
           <form onSubmit={handleChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
             <div>
-              <label className="form-label">
+              <label htmlFor="account-current-password" className="form-label">
                 Current / Setup Password
               </label>
               <input
+                id="account-current-password"
                 type="password"
                 placeholder="e.g. admin12345"
                 value={currentPassword}
@@ -285,10 +319,11 @@ export default function AccountSecurityPage() {
             </div>
 
             <div>
-              <label className="form-label">
+              <label htmlFor="account-new-password" className="form-label">
                 New Strong Password (min 8 chars)
               </label>
               <input
+                id="account-new-password"
                 type="password"
                 placeholder="Enter new strong password"
                 value={newPassword}
@@ -299,10 +334,11 @@ export default function AccountSecurityPage() {
             </div>
 
             <div>
-              <label className="form-label">
+              <label htmlFor="account-confirm-password" className="form-label">
                 Confirm New Password
               </label>
               <input
+                id="account-confirm-password"
                 type="password"
                 placeholder="Confirm new password"
                 value={confirmPassword}
@@ -348,11 +384,64 @@ export default function AccountSecurityPage() {
             Devices authorized with cryptographic bearer tokens to upload driving telemetry.
           </p>
 
-          {devicesLoading ? (
+          {devicesError && devicesLoaded && (
+            <div
+              role="alert"
+              style={{
+                padding: '0.65rem 0.85rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-amber-bg)',
+                border: '1px solid var(--accent-amber)',
+                color: 'var(--accent-amber)',
+                fontSize: '0.8rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>Showing previously loaded devices (stale): {devicesError}</span>
+              <button type="button" className="btn-secondary" onClick={fetchProfileAndDevices} style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}>
+                Retry
+              </button>
+            </div>
+          )}
+
+          {devicesLoading && !devicesLoaded ? (
             <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
               Loading authorized devices...
             </div>
-          ) : devices.length === 0 ? (
+          ) : devicesError && !devicesLoaded ? (
+            <div
+              role="alert"
+              style={{
+                padding: '1.25rem 1rem',
+                background: 'var(--accent-red-bg)',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--accent-red)',
+                color: 'var(--accent-red)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                textAlign: 'center',
+                gap: '0.65rem'
+              }}
+            >
+              <AlertCircle size={22} />
+              <p style={{ fontSize: '0.85rem', margin: 0 }}>
+                Could not load paired head units: {devicesError}
+              </p>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={fetchProfileAndDevices}
+                style={{ fontSize: '0.8rem', padding: '0.35rem 0.75rem' }}
+              >
+                Retry
+              </button>
+            </div>
+          ) : devicesLoaded && devices.length === 0 ? (
             <div style={{
               padding: '1.75rem 1rem',
               textAlign: 'center',

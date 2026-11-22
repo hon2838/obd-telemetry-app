@@ -142,9 +142,7 @@ class PerformanceActivity : AppCompatActivity() {
             row.addView(header)
 
             row.addView(TextView(this).apply {
-                text = String.format(Locale.getDefault(),
-                    "0-100 km/h  •  top speed %.1f km/h  •  Drive #%s",
-                    run.optDouble("maxSpeedReached", 0.0), run.optString("driveId"))
+                text = formatRunSummary(run)
                 setTextColor(getColor(R.color.text_secondary))
                 textSize = 13f
                 setPadding(0, 10, 0, 0)
@@ -158,6 +156,35 @@ class PerformanceActivity : AppCompatActivity() {
             this.text = text
             setTextColor(getColor(R.color.text_muted))
             textSize = sizeSp.toFloat()
+        }
+    }
+
+    companion object {
+        internal fun formatRunSummary(
+            run: org.json.JSONObject,
+            locale: Locale = Locale.getDefault()
+        ): String {
+            val rawMaxSpeed = if (!run.isNull("maxSpeedReached")) {
+                run.optDouble("maxSpeedReached", Double.NaN)
+            } else {
+                Double.NaN
+            }
+            val speedText = if (rawMaxSpeed.isFinite() && rawMaxSpeed >= 0.0) {
+                String.format(locale, "top speed %.1f km/h", rawMaxSpeed)
+            } else {
+                "top speed unavailable"
+            }
+            val rawDriveId = if (!run.isNull("driveId")) {
+                run.optString("driveId", "").trim()
+            } else {
+                ""
+            }
+            val driveText = if (rawDriveId.isNotEmpty() && rawDriveId != "null") {
+                "Drive #$rawDriveId"
+            } else {
+                "Drive unlinked"
+            }
+            return "0-100 km/h  •  $speedText  •  $driveText"
         }
     }
 }

@@ -24,11 +24,12 @@ export function calculateBackoffDelay(
   const jitter = capped * 0.25 * randomFn();
   return Math.min(MAX_BACKOFF_MS, Math.round(capped + jitter));
 }
-/** Polls only while visible, aborts hidden/obsolete work, and never overlaps requests. */
+/** Polls only while visible and enabled. Return false to back off when a retry is needed. */
 export function useVisibilityPolling(
-  task: (signal: AbortSignal) => Promise<void>,
+  task: (signal: AbortSignal) => Promise<void | boolean>,
   intervalMs: number | (() => number),
   dependencies: React.DependencyList,
+  enabled = true,
 ) {
   const taskRef = useRef(task);
   taskRef.current = task;
@@ -36,6 +37,7 @@ export function useVisibilityPolling(
   intervalRef.current = intervalMs;
 
   useEffect(() => {
+    if (!enabled) return;
     let disposed = false;
     let running = false;
     let consecutiveFailures = 0;
@@ -51,8 +53,10 @@ export function useVisibilityPolling(
       running = true;
       controller = new AbortController();
       try {
-        await taskRef.current(controller.signal);
-        consecutiveFailures = 0;
+        const result = await taskRef.current(controller.signal);
+        if (!controller.signal.aborted) {
+          consecutiveFailures = result === false ? consecutiveFailures + 1 : 0;
+        }
       } catch (error) {
         if (!isAbortError(error)) {
           consecutiveFailures++;
@@ -91,5 +95,5 @@ export function useVisibilityPolling(
     };
     // The caller controls restart semantics through dependencies.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, dependencies);
+  }, [...dependencies, enabled]);
 }

@@ -29,6 +29,7 @@ data class TelemetryEntity(
     val longitude: Double,
     val altitude: Double,
     val gpsSpeed: Float,
+    val gpsSpeedValid: Boolean? = null,
     val engineLoad: Int?,
     val throttlePos: Int?,
     val fuelLevel: Int?,

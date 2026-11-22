@@ -3,7 +3,12 @@ const MAX_INTERVAL_MS = 30_000;
 const MIN_LEADERBOARD_COVERAGE = 0.8;
 const IDLE_SPEED_KMH = 1;
 const numeric = (value, max = Infinity) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= max;
-const knownSpeed = record => numeric(record.speed, 500) ? record.speed : validGps(record) && numeric(record.gpsSpeed, 500) ? record.gpsSpeed : null;
+const knownGpsSpeed = record => {
+  if (record.gpsSpeedValid === false) return null;
+  if (record.gpsSpeedValid === true) return numeric(record.gpsSpeed, 500) ? record.gpsSpeed : null;
+  return validGps(record) && numeric(record.gpsSpeed, 500) && record.gpsSpeed > 0 ? record.gpsSpeed : null;
+};
+const knownSpeed = record => numeric(record.speed, 500) ? record.speed : knownGpsSpeed(record);
 const knownObdSpeed = record => numeric(record.speed, 500) ? record.speed : null;
 const engineRunning = record => numeric(record.rpm, 20_000) && record.rpm > 0;
 const fuelRate = record => engineRunning(record) && record.fuelSystemStatus === 2 && numeric(record.estimatedFuelRateLph, 1000) ? record.estimatedFuelRateLph : null;
@@ -280,4 +285,4 @@ function createTripMetricsAccumulator(vehicleId = 'default') {
   };
 }
 
-module.exports = { calculateTripMetrics, normalizeTripRecords, knownSpeed, validGps, MAX_INTERVAL_MS, createTripMetricsAccumulator };
+module.exports = { calculateTripMetrics, normalizeTripRecords, knownSpeed, knownGpsSpeed, validGps, MAX_INTERVAL_MS, createTripMetricsAccumulator };

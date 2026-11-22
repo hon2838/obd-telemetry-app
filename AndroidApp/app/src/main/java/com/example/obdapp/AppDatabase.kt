@@ -8,7 +8,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import java.util.UUID
 
-@Database(entities = [TelemetryEntity::class, FuelLogEntity::class, MaintenanceEntity::class, CommandInboxEntity::class], version = 11, exportSchema = true)
+@Database(entities = [TelemetryEntity::class, FuelLogEntity::class, MaintenanceEntity::class, CommandInboxEntity::class], version = 12, exportSchema = true)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun telemetryDao(): TelemetryDao
     abstract fun fuelLogDao(): FuelLogDao
@@ -164,6 +164,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Nullable flag distinguishing measured stationary 0 km/h from unavailable/expired GPS speed.
+                db.execSQL("ALTER TABLE `telemetry_data` ADD COLUMN `gpsSpeedValid` INTEGER")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -181,7 +188,8 @@ abstract class AppDatabase : RoomDatabase() {
                     MIGRATION_7_8,
                     MIGRATION_8_9,
                     MIGRATION_9_10,
-                    MIGRATION_10_11
+                    MIGRATION_10_11,
+                    MIGRATION_11_12
                 )
                 .build()
                 INSTANCE = instance
