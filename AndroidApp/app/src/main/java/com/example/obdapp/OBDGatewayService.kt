@@ -996,6 +996,7 @@ class OBDGatewayService : Service(), LocationListener {
                         putExtra("coolant", telemetry.coolantTemp ?: -1)
                         putExtra("throttle", telemetry.throttlePos ?: -1)
                         putExtra("load", telemetry.engineLoad ?: -1)
+                        telemetry.fuelLevel?.let { putExtra("fuel_level", it) }
                         putExtra("maf", telemetry.mafGps ?: -1.0)
                         putExtra("fuel_status", telemetry.fuelSystemStatus ?: -1)
                         putExtra("iat", obdSensorSnapshot?.intakeAirTemp.takeIf { obdConnectedForSample } ?: -1)

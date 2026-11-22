@@ -13,6 +13,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -74,6 +75,9 @@ class MainActivity : AppCompatActivity() {
     private var cockpitSlots: List<TelemetryWidgetView> = emptyList()
     private lateinit var dashboardConfigManager: DashboardConfigManager
     private var cockpitRoot: androidx.constraintlayout.widget.ConstraintLayout? = null
+    private var compactCockpit: CompactCockpitView? = null
+    private var compactSample: CompactCockpitSample? = null
+    private var compactCollecting = false
     private var currentScreenClass: ScreenClass = ScreenClass.EXPANSIVE_LAND
     private var focusedSlotIndex: Int? = null
 
@@ -216,11 +220,16 @@ class MainActivity : AppCompatActivity() {
                         status.contains("Suspended", true)) {
                         fuelConnectionOk = false
                         speedComparison = speedComparison?.copy(obdKmh = null)
+                        compactSample = compactSample?.takeUnless { it.demo }?.let { sample ->
+                            sample.copy(adapterConnected = false,
+                                speedComparison = sample.speedComparison?.copy(obdKmh = null))
+                        } ?: compactSample
                         updateSpeedComparison()
                         updateTripFuelReadout()
                         updateFuelEstimate()
                     }
                     updateStatusUi(status)
+                    renderCompactCockpit()
                 }
             }
         }
@@ -388,29 +397,32 @@ class MainActivity : AppCompatActivity() {
             tvSprintTime.setTextColor(getColor(R.color.text_primary))
         }
 
-        // Update modern customizable cockpit slots (skipping GONE slots to save CPU/GPU cycles)
-        for (slot in cockpitSlots) {
-            if (slot.visibility == View.GONE) continue
-            val value: Double? = when (slot.currentMetric) {
-                TelemetryMetric.SPEED -> if (speed >= 0f) speed.toDouble() else null
-                TelemetryMetric.RPM -> if (rpm >= 0) rpm.toDouble() else null
-                TelemetryMetric.COOLANT -> if (coolant != -1) coolant.toDouble() else null
-                TelemetryMetric.BATTERY -> if (volt >= 0f) volt.toDouble() else null
-                TelemetryMetric.THROTTLE -> if (throttle != -1) throttle.toDouble() else null
-                TelemetryMetric.ENGINE_LOAD -> if (load != -1) load.toDouble() else null
-                TelemetryMetric.INTAKE_TEMP -> if (iat != -1) iat.toDouble() else null
-                TelemetryMetric.FUEL_ECONOMY -> if (lastFuelEconomy != null && lastFuelEconomy!! >= 0.0) lastFuelEconomy else null
-                TelemetryMetric.FUEL_RATE -> if (lastFuelRate != null && lastFuelRate!! >= 0.0) lastFuelRate else null
-                TelemetryMetric.GPS_ALTITUDE -> if (hasAltitude) alt else null
-                TelemetryMetric.FUEL_LEVEL -> {
-                    val fl = it.getIntOrNumber("fuel_level", -1)
-                    if (fl >= 0) fl.toDouble() else null
-                }
-                TelemetryMetric.TIMING_ADVANCE -> if (it.hasExtra("timing")) it.getDoubleOrNumber("timing", 0.0) else null
-                TelemetryMetric.MANIFOLD_PRESSURE -> if (map != -1) map.toDouble() else null
-                TelemetryMetric.MASS_AIR_FLOW -> if (maf >= 0.0) maf else null
+        val readings = mapOf(
+            TelemetryMetric.SPEED to speed.takeIf { it >= 0 }?.toDouble(),
+            TelemetryMetric.RPM to rpm.takeIf { it >= 0 }?.toDouble(),
+            TelemetryMetric.COOLANT to coolant.takeUnless { it == -1 }?.toDouble(),
+            TelemetryMetric.BATTERY to volt.takeIf { it >= 0 }?.toDouble(),
+            TelemetryMetric.THROTTLE to throttle.takeIf { it in 0..100 }?.toDouble(),
+            TelemetryMetric.ENGINE_LOAD to load.takeIf { it in 0..100 }?.toDouble(),
+            TelemetryMetric.INTAKE_TEMP to iat.takeUnless { it == -1 }?.toDouble(),
+            TelemetryMetric.FUEL_ECONOMY to lastFuelEconomy?.takeIf { it >= 0 },
+            TelemetryMetric.FUEL_RATE to lastFuelRate?.takeIf { it >= 0 },
+            TelemetryMetric.GPS_ALTITUDE to alt.takeIf { hasAltitude },
+            TelemetryMetric.FUEL_LEVEL to it.getIntOrNumber("fuel_level", -1).takeIf { it in 0..100 }?.toDouble(),
+            TelemetryMetric.TIMING_ADVANCE to it.getDoubleOrNumber("timing", Double.NaN).takeIf { it.isFinite() },
+            TelemetryMetric.MANIFOLD_PRESSURE to map.takeIf { it >= 0 }?.toDouble(),
+            TelemetryMetric.MASS_AIR_FLOW to maf.takeIf { it >= 0 }
+        )
+        if (compactCockpit?.visibility != View.VISIBLE) {
+            for (slot in cockpitSlots) {
+                if (slot.visibility != View.GONE) slot.updateValue(readings[slot.currentMetric])
             }
-            slot.updateValue(value)
+        }
+        if (isTrustedLive && !isDemoMode && sampleVehicle == activeVehicle) {
+            compactCollecting = true
+            compactSample = CompactCockpitSample(activeVehicle, sampleAt, readings, fuelConnectionOk,
+                speedComparison, tripFuelReading)
+            renderCompactCockpit()
         }
 
         tvCockpitStatus?.text = obdStatus
@@ -442,6 +454,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setServiceRunningUi(running: Boolean) {
+        compactCollecting = running
         if (!running) {
             speedComparison = null
             primarySpeedSource = ""
@@ -451,17 +464,26 @@ class MainActivity : AppCompatActivity() {
             lastFuelRate = null
             updateFuelEstimate()
             updateTripFuelReadout()
+            if (!isDemoMode) {
+                lastTelemetryAt = 0L
+                cockpitSlots.forEach { it.setUnavailable() }
+                compactSample = compactSample?.copy(
+                    capturedAtMs = 0L, readings = emptyMap(), adapterConnected = false, speedComparison = null
+                )
+            }
         }
         btnStart.isEnabled = !running
         btnStop.isEnabled = running
         btnStart.alpha = if (running) 0.5f else 1f
         btnStop.alpha = if (running) 1f else 0.5f
+        renderCompactCockpit()
     }
 
     private fun updateTelemetryAge() {
         updateSpeedComparison()
         updateTripFuelReadout()
         updateFuelEstimate()
+        renderCompactCockpit()
         if (lastTelemetryAt == 0L) {
             tvTelemetryAge.text = getString(R.string.telemetry_waiting)
             tvTelemetryAge.setTextColor(getColor(R.color.text_muted))
@@ -469,10 +491,23 @@ class MainActivity : AppCompatActivity() {
             tvCockpitAge?.setTextColor(getColor(R.color.text_muted))
             return
         }
-        val ageSec = (System.currentTimeMillis() - lastTelemetryAt) / 1000
-        tvTelemetryAge.text = if (ageSec < 5) getString(R.string.telemetry_live) else getString(R.string.telemetry_updated, ageSec)
+        val ageMs = System.currentTimeMillis() - lastTelemetryAt
+        val fresh = ageMs in 0..FuelConsumptionEstimate.MAX_READING_AGE_MS
+        if (!fresh) {
+            cockpitSlots.filter { it.isMetricAvailable }.forEach { it.setUnavailable() }
+        }
+        val ageSec = ageMs.coerceAtLeast(0L) / 1000
+        tvTelemetryAge.text = when {
+            fresh -> getString(R.string.telemetry_live)
+            ageMs < 0 -> getString(R.string.telemetry_waiting)
+            else -> getString(R.string.telemetry_updated, ageSec)
+        }
         tvTelemetryAge.setTextColor(if (ageSec > 90) getColor(R.color.accent_red_text) else getColor(R.color.text_muted))
-        tvCockpitAge?.text = if (ageSec < 5) "LIVE" else "${ageSec}s"
+        tvCockpitAge?.text = when {
+            fresh -> "LIVE"
+            ageMs < 0 -> "WAITING"
+            else -> "${ageSec}s"
+        }
         tvCockpitAge?.setTextColor(if (ageSec > 90) getColor(R.color.accent_red_text) else getColor(R.color.accent_cyan))
     }
 
@@ -518,6 +553,59 @@ class MainActivity : AppCompatActivity() {
             now - it.sampledAtElapsedMs > FuelConsumptionEstimate.MAX_READING_AGE_MS
         } == true
         for (slot in cockpitSlots) slot.updateTripFuelEconomy(reading?.economyKmL, reading?.coverageRatio, paused)
+    }
+
+    private fun setupCompactCockpit() {
+        val container = findViewById<FrameLayout>(R.id.cockpitDisplay)
+        val header = findViewById<View>(R.id.cockpitHeader)
+        val normalHeaderHeight = header.layoutParams.height
+        val status = findViewById<TextView>(R.id.tvCompactCockpitStatus)
+        val regularHeader = listOf(R.id.tvCockpitTitle, R.id.cockpitStatusDot, R.id.tvCockpitStatus,
+            R.id.cockpitHeaderSpacer, R.id.btnPresetSelector, R.id.btnCustomizeCockpit, R.id.tvCockpitAge)
+            .map { findViewById<View>(it) }
+        val drawer = findViewById<View>(R.id.mainScrollView)
+        val normalDrawerWidth = drawer.layoutParams.width
+        findViewById<View>(R.id.cockpitContent).addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            val width = r - l
+            val density = resources.displayMetrics.density
+            val useCompact = CompactCockpitView.required(width, b - t, density)
+            val wasCompact = compactCockpit?.visibility == View.VISIBLE
+            if (useCompact && compactCockpit == null) {
+                compactCockpit = CompactCockpitView(this).apply { tag = "compact_cockpit" }
+                container.addView(compactCockpit, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            }
+            if (useCompact) {
+                activePresetPopup?.dismiss()
+            } else if (wasCompact) {
+                cockpitSlots.forEach { it.setUnavailable() }
+            }
+            val regularVisibility = if (useCompact) View.GONE else View.VISIBLE
+            val compactVisibility = if (useCompact) View.VISIBLE else View.GONE
+            cockpitRoot?.visibility = regularVisibility
+            regularHeader.forEach { it.visibility = regularVisibility }
+            compactCockpit?.visibility = compactVisibility
+            status.visibility = compactVisibility
+            val headerHeight = if (useCompact) (48 * density).toInt() else normalHeaderHeight
+            if (header.layoutParams.height != headerHeight) {
+                header.layoutParams = header.layoutParams.apply { height = headerHeight }
+            }
+            val drawerWidth = if (useCompact) minOf(normalDrawerWidth,
+                (width - 48 * density).toInt().coerceAtLeast(1)) else normalDrawerWidth
+            if (drawer.layoutParams.width != drawerWidth) {
+                drawer.layoutParams = drawer.layoutParams.apply { this.width = drawerWidth }
+            }
+            renderCompactCockpit()
+        }
+    }
+
+    private fun renderCompactCockpit() {
+        val compact = compactCockpit?.takeIf { it.visibility == View.VISIBLE } ?: return
+        val status = compact.show(compactSample, VehiclePrefs.getActiveVehicleId(this), compactCollecting,
+            System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
+        val header = findViewById<TextView>(R.id.tvCompactCockpitStatus)
+        val title = "OBD COCKPIT  ·  $status"
+        if (header.text.toString() != title) header.text = title
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -626,6 +714,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupCockpitPresetsAndSlots()
+        setupCompactCockpit()
 
         btnSimulateData = findViewById(R.id.btnSimulateData)
         btnSimulateData?.setOnClickListener {
@@ -794,8 +883,10 @@ class MainActivity : AppCompatActivity() {
                 if (suppress) { suppress = false; return }
                 VehiclePrefs.setActiveVehicle(this@MainActivity, vehicles[position].id)
                 tripFuelReading = null
+                compactSample = null
                 updateTripFuelReadout()
                 updateSpeedComparison()
+                renderCompactCockpit()
                 setupBluetoothSpinner() // re-select the adapter bound to this vehicle
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1764,9 +1855,8 @@ class MainActivity : AppCompatActivity() {
                 demoSpeedKmh = speed.toFloat()
                 evaluateMotionState()
 
-                for (slot in cockpitSlots) {
-                    if (slot.visibility == View.GONE) continue
-                    val value: Double = when (slot.currentMetric) {
+                val readings = TelemetryMetric.entries.associateWith { metric ->
+                    when (metric) {
                         TelemetryMetric.SPEED -> speed
                         TelemetryMetric.RPM -> rpm
                         TelemetryMetric.COOLANT -> coolant
@@ -1782,7 +1872,11 @@ class MainActivity : AppCompatActivity() {
                         TelemetryMetric.MANIFOLD_PRESSURE -> 32.0 + (load * 0.8)
                         TelemetryMetric.MASS_AIR_FLOW -> 2.5 + (rpm / 800.0) * (load / 25.0) * 3.2
                     }
-                    slot.updateValue(value)
+                }
+                if (compactCockpit?.visibility != View.VISIBLE) {
+                    for (slot in cockpitSlots) {
+                        if (slot.visibility != View.GONE) slot.updateValue(readings[slot.currentMetric])
+                    }
                 }
 
                 tvGpsSpeed.text = String.format(Locale.US, "%.1f km/h (SIM)", speed)
@@ -1794,6 +1888,9 @@ class MainActivity : AppCompatActivity() {
                 sparkline?.push(rpm.toInt(), speed.toFloat())
                 tvCockpitAge?.text = "LIVE"
                 lastTelemetryAt = System.currentTimeMillis()
+                compactSample = CompactCockpitSample(VehiclePrefs.getActiveVehicleId(this@MainActivity),
+                    lastTelemetryAt, readings, adapterConnected = true, demo = true)
+                renderCompactCockpit()
 
                 delay(100)
             }
@@ -1802,6 +1899,10 @@ class MainActivity : AppCompatActivity() {
 
     fun stopDemoMode() {
         isDemoMode = false
+        if (compactSample?.demo == true) {
+            compactSample = null
+            renderCompactCockpit()
+        }
         demoJob?.cancel()
         demoJob = null
         demoSpeedKmh = 0f

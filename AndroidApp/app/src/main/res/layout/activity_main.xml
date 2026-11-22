@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.drawerlayout.widget.DrawerLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/drawerLayout"
     android:layout_width="match_parent"
@@ -9,12 +10,14 @@
 
     <!-- PRIMARY SCREEN: 100% Full-Bleed Cockpit Dashboard (Unified Portrait & Landscape) -->
     <LinearLayout
+        android:id="@+id/cockpitContent"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical">
 
         <!-- Sleek Automotive Cockpit Header Bar -->
         <LinearLayout
+            android:id="@+id/cockpitHeader"
             android:layout_width="match_parent"
             android:layout_height="52dp"
             android:orientation="horizontal"
@@ -34,6 +37,7 @@
 
             <!-- Cockpit Brand & Connection Dot -->
             <TextView
+                android:id="@+id/tvCockpitTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
@@ -61,6 +65,7 @@
                 android:textSize="11sp" />
 
             <View
+                android:id="@+id/cockpitHeaderSpacer"
                 android:layout_width="0dp"
                 android:layout_height="0dp"
                 android:layout_weight="1" />
@@ -103,14 +108,32 @@
                 android:textColor="@color/accent_cyan"
                 android:textSize="11sp"
                 android:textStyle="bold" />
+
+            <androidx.appcompat.widget.AppCompatTextView
+                android:id="@+id/tvCompactCockpitStatus"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="center_vertical"
+                android:maxLines="1"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                app:autoSizeMaxTextSize="12sp"
+                app:autoSizeMinTextSize="10dp"
+                app:autoSizeStepGranularity="1px"
+                app:autoSizeTextType="uniform"
+                android:visibility="gone" />
         </LinearLayout>
 
-        <!-- Dynamic Customizable Gauges Grid -->
-        <include
-            layout="@layout/view_cockpit_dashboard"
+        <FrameLayout
+            android:id="@+id/cockpitDisplay"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_weight="1">
+
+            <include layout="@layout/view_cockpit_dashboard" />
+        </FrameLayout>
 
     </LinearLayout>
 
