@@ -54,41 +54,65 @@ internal class CompactCockpitView(context: Context) : LinearLayout(context) {
 
     init {
         orientation = VERTICAL
-        setPadding(dp(3), dp(2), dp(3), dp(3))
+        setPadding(dp(5), 0, dp(5), dp(3))
         val rows = listOf(
-            listOf(Field.SPEED, Field.RPM),
-            listOf(Field.GPS, Field.SPEED_DELTA, Field.THROTTLE, Field.LOAD),
-            listOf(Field.ECONOMY, Field.TRIP, Field.RATE, Field.COVERAGE),
-            listOf(Field.COOLANT, Field.INTAKE, Field.BATTERY, Field.TANK),
-            listOf(Field.MAP, Field.MAF, Field.TIMING, Field.ALTITUDE)
+            Field.SPEED to Field.RPM,
+            Field.GPS to Field.SPEED_DELTA,
+            Field.THROTTLE to Field.LOAD,
+            Field.ECONOMY to Field.TRIP,
+            Field.RATE to Field.COVERAGE,
+            Field.COOLANT to Field.INTAKE,
+            Field.BATTERY to Field.TANK,
+            Field.MAP to Field.MAF,
+            Field.TIMING to Field.ALTITUDE
         )
-        rows.forEachIndexed { index, fields ->
+        val ruleColor = ContextCompat.getColor(context, R.color.border_subtle)
+        val stripeColor = ContextCompat.getColor(context, R.color.card)
+        rows.forEachIndexed { index, (left, right) ->
             val hero = index == 0
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            for (field in fields) {
-                val card = LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    setBackgroundResource(R.drawable.card_bg)
-                    setPadding(dp(2), 0, dp(2), 0)
-                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
-                }
-                val label = singleLineText(8, if (hero) 12 else 10, R.color.text_secondary)
-                label.text = field.label
-                val value = singleLineText(10, if (hero) 30 else 18,
-                    if (hero) R.color.accent_cyan else R.color.text_primary)
-                value.tag = "compact_${field.name.lowercase(Locale.ROOT)}"
-                value.text = UNAVAILABLE
-                card.contentDescription = "${field.label}, unavailable"
-                val labelWeight = if (hero) 0.32f else 0.46f
-                card.addView(label, LayoutParams(LayoutParams.MATCH_PARENT, 0, labelWeight))
-                card.addView(value, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f - labelWeight))
-                row.addView(card, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                    setMargins(dp(1), dp(1), dp(1), dp(1))
-                })
-                cells[field] = Cell(card, label, value)
+            val row = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                if (index % 2 == 0) setBackgroundColor(stripeColor)
+                addView(makeCell(left, hero), LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                addView(View(context).apply { setBackgroundColor(ruleColor) }, LayoutParams(1, LayoutParams.MATCH_PARENT))
+                addView(makeCell(right, hero), LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             }
-            addView(row, LayoutParams(LayoutParams.MATCH_PARENT, 0, if (hero) 1.35f else 1f))
+            addView(row, LayoutParams(LayoutParams.MATCH_PARENT, 0, if (hero) 2.1f else 1f))
+            if (index != rows.lastIndex) {
+                addView(View(context).apply { setBackgroundColor(ruleColor) }, LayoutParams(LayoutParams.MATCH_PARENT, 1))
+            }
         }
+    }
+
+    private fun makeCell(field: Field, hero: Boolean): View {
+        val group = LinearLayout(context).apply {
+            orientation = if (hero) VERTICAL else HORIZONTAL
+            setPadding(dp(6), 0, dp(6), 0)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "${field.label}, unavailable"
+        }
+        val label = singleLineText(8, if (hero) 12 else 11, R.color.text_secondary).apply {
+            text = field.label
+            if (!hero) gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        }
+        val value = singleLineText(10, if (hero) 30 else 15,
+            if (hero) R.color.accent_cyan else R.color.text_primary).apply {
+            tag = "compact_${field.name.lowercase(Locale.ROOT)}"
+            text = UNAVAILABLE
+            fontFeatureSettings = "tnum"
+            if (!hero) gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        if (hero) {
+            group.addView(label, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.38f))
+            group.addView(value, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.62f))
+        } else {
+            group.addView(label, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.66f))
+            group.addView(value, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.34f).apply {
+                marginStart = dp(3)
+            })
+        }
+        cells[field] = Cell(group, label, value)
+        return group
     }
 
     /** Returns a short status for the compact header. Cumulative trip data may remain paused. */
