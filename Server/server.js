@@ -802,7 +802,6 @@ function invalidateAnalyticsCaches({ telemetry = false, vehicles = false, vehicl
     latestCaptureCache.clear()
     tripSummaryCache.clear()
     allDriveBoundsCache = null
-    ensureTripSummariesReady()
     return
   }
   if (!telemetry) return
@@ -2316,9 +2315,6 @@ fastify.post('/api/telemetry/batch', {
         }
       }
       nextIngestSeq += accepted.length;
-      if (sqliteStorage && accepted.length > 0) {
-        ensureTripSummariesReady();
-      }
       const affectedVehicles = new Set(accepted.map(record => record.vehicleId || DEFAULT_VEHICLE_ID));
       for (const vehicleId of affectedVehicles) {
         invalidateAnalyticsCaches({ telemetry: true, vehicleId });
@@ -2326,6 +2322,13 @@ fastify.post('/api/telemetry/batch', {
 
       if (commandQueueChanged) {
         pendingCommands = remainingCommands;
+      }
+      if (sqliteStorage && accepted.length > 0) {
+        try {
+          ensureTripSummariesReady();
+        } catch (err) {
+          request.log.warn({ err }, 'Trip summary refresh failed after telemetry commit');
+        }
       }
       const commandsForResponse = protocolV2
         ? commandsToSend.map(({ id, command, vehicleId, expiresAt }) => ({ id, command, vehicleId, expiresAt }))
@@ -2548,6 +2551,32 @@ fastify.get('/api/drives', async (request, reply) => {
   const search = typeof request.query?.search === 'string'
     ? request.query.search.trim().slice(0, 128).toLowerCase()
     : ''
+  let localDateFormat, shortDateFormat, localIsoFormat
+  let useViewerDate = false
+  if (search) {
+    const { searchLocale, searchTimeZone } = request.query
+    useViewerDate = searchLocale !== undefined || searchTimeZone !== undefined
+    if (useViewerDate) {
+      if ([searchLocale, searchTimeZone].some(value => value !== undefined &&
+        (typeof value !== 'string' || value.length > 128))) {
+        return reply.status(400).send({ error: 'Invalid trip search locale or time zone' })
+      }
+      try {
+        localDateFormat = new Intl.DateTimeFormat(searchLocale, { timeZone: searchTimeZone })
+        shortDateFormat = new Intl.DateTimeFormat(searchLocale, {
+          timeZone: searchTimeZone, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+        })
+        localIsoFormat = new Intl.DateTimeFormat('sv-SE', {
+          timeZone: searchTimeZone, year: 'numeric', month: '2-digit', day: '2-digit'
+        })
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error
+        return reply.status(400).send({ error: 'Invalid trip search locale or time zone' })
+      }
+    } else {
+      localDateFormat = new Intl.DateTimeFormat()
+    }
+  }
 
   const distances = newestFirst
     .map(d => d.summary?.distanceKm)
@@ -2571,14 +2600,16 @@ fastify.get('/api/drives', async (request, reply) => {
   let filtered = newestFirst
   if (search) {
     filtered = filtered.filter(d => {
-      const idMatch = String(d.id).toLowerCase().includes(search)
-      const labelMatch = (d.label || '').toLowerCase().includes(search)
-      const localeDate = new Date(d.startTime).toLocaleDateString().toLowerCase()
-      const isoDate = new Date(d.startTime).toISOString().slice(0, 10)
+      const date = new Date(d.startTime)
+      const label = useViewerDate ? `Drive #${d.id}` : d.label || ''
+      const localeDate = localDateFormat.format(date).toLowerCase()
+      const shortDate = shortDateFormat?.format(date).toLowerCase() || ''
+      const isoDate = localIsoFormat ? localIsoFormat.format(date) : date.toISOString().slice(0, 10)
       const distStr = d.summary?.distanceKm !== null && d.summary?.distanceKm !== undefined
         ? String(d.summary.distanceKm).toLowerCase()
         : ''
-      return idMatch || labelMatch || localeDate.includes(search) || isoDate.includes(search) || distStr.includes(search)
+      return String(d.id).toLowerCase().includes(search) || label.toLowerCase().includes(search) ||
+        localeDate.includes(search) || shortDate.includes(search) || isoDate.includes(search) || distStr.includes(search)
     })
   }
   if (startTime !== null) {

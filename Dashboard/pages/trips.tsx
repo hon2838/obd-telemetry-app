@@ -74,6 +74,9 @@ interface LeaderboardData {
 
 export const MAX_DETAIL_CHART_POINTS = 750;
 const MAX_DETAIL_MAP_POINTS = 2000;
+const tripDateFormat: Intl.DateTimeFormatOptions = {
+  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+};
 
 export function decimateChartPoints<T>(points: T[], maxPoints: number): T[] {
   if (points.length <= maxPoints) return points;
@@ -494,7 +497,12 @@ export default function TripsDashboard() {
       page,
       pageSize,
     };
-    if (searchQuery.trim()) queryParams.search = searchQuery.trim();
+    if (searchQuery.trim()) {
+      const { locale, timeZone } = new Intl.DateTimeFormat().resolvedOptions();
+      queryParams.search = searchQuery.trim();
+      queryParams.searchLocale = locale;
+      queryParams.searchTimeZone = timeZone;
+    }
     if (startDate) queryParams.startTime = new Date(`${startDate}T00:00:00`).getTime();
     if (endDate) queryParams.endTime = new Date(`${endDate}T23:59:59.999`).getTime();
 
@@ -566,8 +574,9 @@ export default function TripsDashboard() {
         const idMatch = String(d.id).includes(q);
         const labelMatch = (d.label || '').toLowerCase().includes(q);
         const dateStr = new Date(d.startTime).toLocaleDateString().toLowerCase();
+        const displayedDate = new Date(d.startTime).toLocaleDateString([], tripDateFormat).toLowerCase();
         const distStr = String(d.summary?.distanceKm || '');
-        return idMatch || labelMatch || dateStr.includes(q) || distStr.includes(q);
+        return idMatch || labelMatch || dateStr.includes(q) || displayedDate.includes(q) || distStr.includes(q);
       });
     }
     if (startDate) {
@@ -878,9 +887,7 @@ export default function TripsDashboard() {
                 </thead>
                 <tbody>
                   {paginatedDrives.map(drive => {
-                    const startStr = new Date(drive.startTime).toLocaleDateString([], {
-                      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
-                    });
+                    const startStr = new Date(drive.startTime).toLocaleDateString([], tripDateFormat);
                     return (
                       <tr
                         key={drive.id}

@@ -2,6 +2,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
 const { initSqliteStorage } = require('./sqlite_storage');
 
 const SERVER_FILE = path.join(__dirname, 'server.js');
@@ -808,7 +809,7 @@ describe('Bounded SQLite Telemetry Engine', () => {
       const initialStats = backend.sqliteStorage.getTripSummarySyncStats();
       const drivesA = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=car-a', headers: auth })).json();
 
-      // 1. Live append to Car A drive 2 only scans that 1 window (NOT Car B's 50 rows or Car A drive 1's 6 rows)
+      // 1. Live append to Car A drive 2 only reads the new sample.
       const beforeAppend = backend.sqliteStorage.getTripSummarySyncStats();
       await fastify.inject({
         method: 'POST',
@@ -904,7 +905,7 @@ describe('Bounded SQLite Telemetry Engine', () => {
     `);
 
     expect(seedPhase.initialIds).toEqual(['car-a-2', 'car-a-1']);
-    expect(seedPhase.appendDeltaRows).toBe(7); // only car-a-2 (6 + 1 rows), NOT car-b (50) or car-a-1 (6)
+    expect(seedPhase.appendDeltaRows).toBe(1);
     expect(seedPhase.dupStatus).toBe(201);
     expect(seedPhase.dupAccepted).toEqual([]);
     expect(seedPhase.dupDeltaRows).toBe(0);
@@ -921,11 +922,15 @@ describe('Bounded SQLite Telemetry Engine', () => {
     expect(seedPhase.allowedStatus).toBe(200);
     expect(seedPhase.forbiddenStatus).toBe(403);
 
-    // 7. Full process restart reads persisted summaries with 0 fullRebuilds and 0 telemetryRowsScanned
+    // 7. An older database upgrades without rebuilding trips or losing aliases.
+    const legacyDb = new DatabaseSync(path.join(tempDir, 'telemetry.sqlite'));
+    legacyDb.exec('ALTER TABLE trip_summaries DROP COLUMN accumulator_json');
+    legacyDb.close();
     const restartPhase = runServerProbe(tempDir, `
       const stats = backend.sqliteStorage.getTripSummarySyncStats();
       const drivesA = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=car-a', headers: auth })).json();
       const overviewA = (await fastify.inject({ method: 'GET', url: '/api/drives/overview?vehicle=car-a', headers: auth })).json();
+      const alias = (await fastify.inject({ method: 'GET', url: '/api/drives/car-a-2', headers: auth })).json();
       // Delete car-b and reassign its telemetry to default; default rebuilds accurately and car-b summaries are cleaned up
       const delRes = await fastify.inject({ method: 'DELETE', url: '/api/vehicles/car-b?reassign=default', headers: auth });
       const drivesDefault = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=default', headers: auth })).json();
@@ -934,6 +939,7 @@ describe('Bounded SQLite Telemetry Engine', () => {
         stats,
         drivesAIds: drivesA.map(d => d.id),
         overviewLastId: overviewA.lastTrip?.id,
+        aliasId: alias.id,
         delStatus: delRes.statusCode,
         defaultDriveCount: drivesDefault.length,
         staleCarBStatus: staleCarB.statusCode
@@ -947,8 +953,124 @@ describe('Bounded SQLite Telemetry Engine', () => {
     });
     expect(restartPhase.drivesAIds).toEqual(['car-a-1', 'car-a-3']);
     expect(restartPhase.overviewLastId).toBe('car-a-1');
+    expect(restartPhase.aliasId).toBe('car-a-1');
     expect(restartPhase.delStatus).toBe(200);
     expect(restartPhase.defaultDriveCount).toBe(10);
     expect(restartPhase.staleCarBStatus).toBe(404);
+  });
+
+  test('recovers a failed summary refresh after durable upload and extends a long trip after restart', () => {
+    const count = 14_402;
+    const baseTime = Date.now() - 6 * 3600_000;
+    const lastTime = baseTime + (count - 1) * 500;
+    const storage = initSqliteStorage(path.join(tempDir, 'telemetry.sqlite'));
+    storage.appendBatch(Array.from({ length: count }, (_, i) => ({
+      timestamp: baseTime + i * 500,
+      ingestSeq: i + 1,
+      vehicleId: 'default',
+      eventId: 'sample-' + i,
+      speed: i % 300 < 12 ? 0 : 45 + i % 20,
+      rpm: 900 + i % 3400,
+      longitude: 101.6,
+      latitude: 3.105 + i * 0.00002,
+      fuelLevel: 75 - i / 700,
+      estimatedFuelRateLph: 4 + i % 5 / 2,
+      fuelSystemStatus: 2
+    })));
+    storage.close();
+
+    runServerProbe(tempDir, 'process.stdout.write(JSON.stringify(backend.sqliteStorage.getTripSummarySyncStats()));');
+
+    const result = runServerProbe(tempDir, `
+      const { buildDriveSummariesFromIterator } = require(${JSON.stringify(path.join(__dirname, 'trip_summary_builder.js'))});
+      const storage = backend.sqliteStorage;
+      const bootStats = storage.getTripSummarySyncStats();
+      const list = () => fastify.inject({ url: '/api/drives?vehicle=default&page=1', headers: auth });
+      const warm = (await list()).json().drives[0];
+      const queued = await fastify.inject({ method: 'POST', url: '/api/commands', headers: auth, payload: { command: 'read_dtc' } });
+      const sync = storage.syncTripSummaries;
+      storage.syncTripSummaries = (...args) => {
+        storage.syncTripSummaries = sync;
+        throw new Error('injected summary refresh failure');
+      };
+      // A late sample at the same timestamp replaces the pending metrics sample.
+      const sameTimeRecord = { timestamp: ${lastTime}, eventId: 'replace-last', speed: 10, rpm: 840, fuelLevel: 56 };
+      const append = record => fastify.inject({ method: 'POST', url: '/api/telemetry/batch', headers: auth, payload: [record] });
+      const upload = await append(sameTimeRecord);
+      const duplicate = await append(sameTimeRecord);
+      const repaired = (await list()).json().drives[0];
+      const recoveredStats = storage.getTripSummarySyncStats();
+
+      const next = await append({ timestamp: ${lastTime + 500}, eventId: 'append-next', speed: 18, rpm: 1400, fuelLevel: 55 });
+      const updated = (await list()).json().drives[0];
+      const direct = (await fastify.inject({ url: '/api/drives/' + warm.id, headers: auth })).json();
+      const full = buildDriveSummariesFromIterator(storage.iterateRecordsForSegmentation('default'))[0].drive;
+      process.stdout.write(JSON.stringify({
+        bootScanned: bootStats.telemetryRowsScanned,
+        warmPoints: warm.summary.pointCount,
+        queued: queued.statusCode,
+        upload: upload.statusCode,
+        receipt: upload.json(),
+        duplicate: duplicate.statusCode,
+        duplicateReceipt: duplicate.json(),
+        repairedPoints: repaired.summary.pointCount,
+        repairedScanned: recoveredStats.telemetryRowsScanned,
+        next: next.statusCode,
+        totalScanned: storage.getTripSummarySyncStats().telemetryRowsScanned,
+        updated, direct, full
+      }));
+    `);
+
+    expect(result.bootScanned).toBe(0);
+    expect(result.warmPoints).toBe(count);
+    expect(result.queued).toBe(200);
+    expect(result.upload).toBe(201);
+    expect(result.receipt.acceptedIds).toEqual(['replace-last']);
+    expect(result.receipt.commands).toEqual(['read_dtc']);
+    expect(result.duplicate).toBe(201);
+    expect(result.duplicateReceipt.duplicateIds).toEqual(['replace-last']);
+    expect(result.duplicateReceipt.commands).toEqual([]);
+    expect(result.repairedPoints).toBe(count + 1);
+    expect(result.repairedScanned).toBe(1);
+    expect(result.next).toBe(201);
+    expect(result.totalScanned).toBe(2);
+    expect(result.updated.summary.pointCount).toBe(count + 2);
+    expect(result.updated.summary.quality.duplicateCount).toBe(1);
+    expect(result.updated).toEqual(result.direct);
+    expect(result.updated).toEqual(result.full);
+  });
+
+  test('paginated trip search uses the viewer date across midnight and preserves legacy UTC ISO search', () => {
+    const timestamp = Date.UTC(2026, 11, 8, 17, 15);
+    const storage = initSqliteStorage(path.join(tempDir, 'telemetry.sqlite'));
+    storage.appendBatch([{ timestamp, ingestSeq: 1, vehicleId: 'default', speed: 40 }]);
+    storage.close();
+
+    const result = runServerProbe(tempDir, `
+      const search = async (text, timeZone) => {
+        const params = new URLSearchParams({ page: '1', search: text });
+        if (timeZone) {
+          params.set('searchLocale', 'en-GB');
+          params.set('searchTimeZone', timeZone);
+        }
+        const res = await fastify.inject({ url: '/api/drives?' + params, headers: auth });
+        return res.statusCode === 200 ? res.json().drives.map(d => d.id) : res.statusCode;
+      };
+      process.stdout.write(JSON.stringify({
+        localDisplayed: await search('9 Dec', 'Asia/Kuala_Lumpur'),
+        localIso: await search('2026-12-09', 'Asia/Kuala_Lumpur'),
+        previousDate: await search('2026-12-08', 'Asia/Kuala_Lumpur'),
+        legacy: await search('2026-12-08'),
+        invalidZone: await search('9 Dec', 'Invalid/Zone')
+      }));
+    `);
+
+    expect(result).toEqual({
+      localDisplayed: ['default-1'],
+      localIso: ['default-1'],
+      previousDate: [],
+      legacy: ['default-1'],
+      invalidZone: 400
+    });
   });
 });

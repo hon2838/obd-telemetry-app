@@ -7,7 +7,8 @@ const {
   resolveVehicleTankInfo,
   formatDriveLabel,
   applyTankInfoToDrive,
-  buildDriveSummariesFromIterator
+  buildDriveSummariesFromIterator,
+  extendDriveSummary
 } = require('./trip_summary_builder');
 
 const TRIP_SUMMARIES_SCHEMA_VERSION = '1';
@@ -270,7 +271,8 @@ function initSqliteStorage(sqlitePath) {
       tank_litres REAL NOT NULL DEFAULT 36,
       tank_capacity_source TEXT NOT NULL DEFAULT 'legacy-default-36-litres',
       label TEXT NOT NULL,
-      summary_json TEXT NOT NULL
+      summary_json TEXT NOT NULL,
+      accumulator_json TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_trip_summaries_vehicle_start
@@ -308,6 +310,9 @@ function initSqliteStorage(sqlitePath) {
   try {
     for (const [name, type] of Object.entries(extendedColumns)) {
       if (!existingColumns.has(name)) db.exec(`ALTER TABLE telemetry ADD COLUMN ${name} ${type}`);
+    }
+    if (!db.prepare('PRAGMA table_info(trip_summaries)').all().some(row => row.name === 'accumulator_json')) {
+      db.exec('ALTER TABLE trip_summaries ADD COLUMN accumulator_json TEXT');
     }
     db.exec('COMMIT');
   } catch (error) {
@@ -545,16 +550,27 @@ function initSqliteStorage(sqlitePath) {
       distance_km, avg_speed, max_speed, max_rpm, duration_min,
       driver_score, estimated_fuel_economy_kml, efficiency_leaderboard_eligible,
       legacy_distance_km, start_level, end_level, tank_litres, tank_capacity_source,
-      label, summary_json
+      label, summary_json, accumulator_json
     ) VALUES (
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?,
       ?, ?, ?, ?, ?,
-      ?, ?
+      ?, ?, ?
     )
   `);
   const deleteTripSummaryByIdStmt = db.prepare('DELETE FROM trip_summaries WHERE id = ?');
+  const latestTripForVehicleStmt = db.prepare(`
+    SELECT id, end_time, accumulator_json FROM trip_summaries
+    WHERE vehicle_id = ? ORDER BY start_time DESC LIMIT 1
+  `);
+  const appendedTripRecordsStmt = db.prepare(`
+    SELECT timestamp, vehicle_id, event_id, ingest_seq, rpm, speed, gps_speed, gps_speed_valid,
+           latitude, longitude, fuel_level, fuel_system_status, estimated_fuel_rate_lph
+    FROM telemetry INDEXED BY idx_telemetry_vehicle_ingest_seq
+    WHERE vehicle_id = ? AND ingest_seq > ? AND timestamp >= ?
+    ORDER BY timestamp ASC, ingest_seq ASC
+  `);
   const updateAliasTargetStmt = db.prepare('UPDATE trip_summary_aliases SET current_id = ? WHERE current_id = ?');
   const insertAliasStmt = db.prepare(`
     INSERT OR REPLACE INTO trip_summary_aliases (old_id, current_id, vehicle_id)
@@ -583,7 +599,8 @@ function initSqliteStorage(sqlitePath) {
       meta?.tankLitres ?? 36,
       meta?.tankCapacitySource || 'legacy-default-36-litres',
       drive.label,
-      JSON.stringify(s)
+      JSON.stringify(s),
+      JSON.stringify(meta.checkpoint)
     );
   }
 
@@ -606,17 +623,7 @@ function initSqliteStorage(sqlitePath) {
       WHERE vehicle_id = ? AND timestamp >= ? AND timestamp <= ?
       ORDER BY timestamp ASC, ingest_seq ASC
     `;
-    const iterator = db.prepare(sql).iterate(vehicleId, startTime, endTime);
-    return (function* countedIterator() {
-      try {
-        for (const row of iterator) {
-          syncStats.telemetryRowsScanned += 1;
-          yield rowToSegmentationRecord(row);
-        }
-      } finally {
-        if (typeof iterator.return === 'function') iterator.return();
-      }
-    }());
+    return countSegmentationRecords(db.prepare(sql).iterate(vehicleId, startTime, endTime));
   }
 
   function createFullSegmentationIterator(vehicleFilter = null) {
@@ -629,17 +636,14 @@ function initSqliteStorage(sqlitePath) {
       WHERE ${sqlWhere}
       ORDER BY vehicle_id ASC, timestamp ASC, ingest_seq ASC
     `;
-    const iterator = db.prepare(sql).iterate(...params);
-    return (function* countedIterator() {
-      try {
-        for (const row of iterator) {
-          syncStats.telemetryRowsScanned += 1;
-          yield rowToSegmentationRecord(row);
-        }
-      } finally {
-        if (typeof iterator.return === 'function') iterator.return();
-      }
-    }());
+    return countSegmentationRecords(db.prepare(sql).iterate(...params));
+  }
+
+  function* countSegmentationRecords(iterator) {
+    for (const row of iterator) {
+      syncStats.telemetryRowsScanned += 1;
+      yield rowToSegmentationRecord(row);
+    }
   }
 
   function assignIdsAndReplaceWindow(vehicleId, overlappingOld, computedEntries) {
@@ -714,9 +718,8 @@ function initSqliteStorage(sqlitePath) {
       const currentMaxSeq = Number(db.prepare('SELECT MAX(ingest_seq) AS maxSeq FROM telemetry').get()?.maxSeq) || 0;
       const currentDirty = db.prepare('SELECT vehicle_id FROM trip_summary_dirty ORDER BY vehicle_id ASC').all().map(r => r.vehicle_id);
 
-      const summaryCount = Number(db.prepare('SELECT COUNT(*) AS count FROM trip_summaries').get()?.count) || 0;
       const needsFullRebuild = currentSchemaVersion !== TRIP_SUMMARIES_SCHEMA_VERSION ||
-        (currentWaterline === 0 && summaryCount === 0);
+        (currentWaterline === 0 && !db.prepare('SELECT 1 FROM trip_summaries LIMIT 1').get());
 
       if (needsFullRebuild) {
         syncStats.fullRebuilds += 1;
@@ -796,6 +799,18 @@ function initSqliteStorage(sqlitePath) {
         `);
 
         for (const [vid, rawWindows] of rawWindowsByVehicle.entries()) {
+          const latest = rawWindows.length === 1 ? latestTripForVehicleStmt.get(vid) : null;
+          const firstNewTime = rawWindows[0].start;
+          if (latest?.accumulator_json && firstNewTime >= latest.end_time && firstNewTime - latest.end_time <= DRIVE_GAP_MS) {
+            const records = countSegmentationRecords(appendedTripRecordsStmt.iterate(vid, currentWaterline, firstNewTime));
+            const { drive, meta } = extendDriveSummary(latest.id, JSON.parse(latest.accumulator_json), records, getVehicleTankInfo);
+            deleteTripSummaryByIdStmt.run(latest.id);
+            persistTripSummaryRow(drive, meta);
+            windowsProcessed += 1;
+            syncStats.incrementalWindows += 1;
+            continue;
+          }
+
           // Expand each raw dirty window against existing persisted trip boundaries,
           // repeating/merging if an expansion overlaps adjacent windows for the same car.
           const expanded = rawWindows.map(win => {

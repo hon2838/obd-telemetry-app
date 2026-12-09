@@ -134,20 +134,16 @@ function calculateTripMetrics(records) {
   };
 }
 
-function createTripMetricsAccumulator(vehicleId = 'default') {
-  let prevPoint = null;
-  let pendingPoint = null;
-  let firstTimestamp = null;
-  let lastTimestamp = null;
-  let usablePointCount = 0;
-  let duplicateCount = 0;
-  let invalidTimestampCount = 0;
-
-  let coveredMs = 0, gapCount = 0, maxGapMs = 0;
-  let speedMs = 0, speedIntegral = 0, fuelMs = 0, litres = 0;
-  let economyMs = 0, economyLitres = 0, economyDistanceKm = 0;
-  let distanceMs = 0, distanceKm = 0, gpsMs = 0, obdDistanceMs = 0, rejectedGpsIntervals = 0;
-  let idleStateMs = 0, idleMs = 0, idleFuelMs = 0, idleLitres = 0;
+function createTripMetricsAccumulator(vehicleId = 'default', checkpoint = {}) {
+  let {
+    prevPoint = null, pendingPoint = null, firstTimestamp = null, lastTimestamp = null,
+    usablePointCount = 0, duplicateCount = 0, invalidTimestampCount = 0,
+    coveredMs = 0, gapCount = 0, maxGapMs = 0,
+    speedMs = 0, speedIntegral = 0, fuelMs = 0, litres = 0,
+    economyMs = 0, economyLitres = 0, economyDistanceKm = 0,
+    distanceMs = 0, distanceKm = 0, gpsMs = 0, obdDistanceMs = 0, rejectedGpsIntervals = 0,
+    idleStateMs = 0, idleMs = 0, idleFuelMs = 0, idleLitres = 0
+  } = checkpoint;
 
   function flushPoint(point) {
     if (usablePointCount === 0) {
@@ -226,6 +222,18 @@ function createTripMetricsAccumulator(vehicleId = 'default') {
         flushPoint(pendingPoint);
         pendingPoint = record;
       }
+    },
+    // Save the pending sample separately so a later row at the same timestamp can replace it.
+    checkpoint() {
+      return {
+        prevPoint, pendingPoint, firstTimestamp, lastTimestamp,
+        usablePointCount, duplicateCount, invalidTimestampCount,
+        coveredMs, gapCount, maxGapMs,
+        speedMs, speedIntegral, fuelMs, litres,
+        economyMs, economyLitres, economyDistanceKm,
+        distanceMs, distanceKm, gpsMs, obdDistanceMs, rejectedGpsIntervals,
+        idleStateMs, idleMs, idleFuelMs, idleLitres
+      };
     },
     finalize() {
       if (pendingPoint !== null) {

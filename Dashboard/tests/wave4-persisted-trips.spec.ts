@@ -158,3 +158,50 @@ test.describe('Wave 4 — Persisted Trip Summaries & Overview Deep Links', () =>
     await expect(notice).toBeHidden();
   });
 });
+
+test.describe('Trip search across midnight', () => {
+  test.use({ locale: 'en-GB', timezoneId: 'Asia/Kuala_Lumpur' });
+
+  test('finds a journey using the date shown in the browser', async ({ page, request }) => {
+    test.skip(!e2eConfigured() || !process.env.E2E_API_KEY, 'Disposable backend credentials and E2E_API_KEY required');
+    const backend = process.env.E2E_BACKEND_URL || 'http://127.0.0.1:3301';
+    const headers = { 'x-api-key': process.env.E2E_API_KEY! };
+    const vehicleId = `trip-local-date-${Date.now()}`;
+    await establishCachedBrowserSession(page);
+
+    const vehicle = await request.post(`${backend}/api/vehicles`, {
+      headers, data: { vehicleId, name: 'Local Date Trip Car' },
+    });
+    expect(vehicle.ok()).toBe(true);
+    // 15 November UTC is already 16 November in Kuala Lumpur.
+    const seed = await request.post(`${backend}/api/telemetry/batch`, {
+      headers, data: [{ timestamp: Date.UTC(2026, 10, 15, 17, 15), vehicleId, eventId: vehicleId, speed: 40 }],
+    });
+    expect(seed.status()).toBe(201);
+
+    await page.addInitScript(id => localStorage.setItem('obd_active_vehicle_id', id), vehicleId);
+    await page.goto('/trips');
+    const row = page.getByRole('region', { name: 'Trip history' }).getByRole('row').filter({ hasText: `Drive #${vehicleId}-1` });
+    await expect(row).toContainText('16 Nov');
+
+    const waitForSearch = (query: string) => page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/drives' && url.searchParams.get('search') === query;
+    });
+    const search = page.getByRole('textbox', { name: 'Search trip history' });
+    const localResponse = waitForSearch('16 Nov');
+    await search.fill('16 Nov');
+    const response = await localResponse;
+    expect(response.status()).toBe(200);
+    const params = new URL(response.url()).searchParams;
+    expect(params.get('searchLocale')).toBe('en-GB');
+    expect(params.get('searchTimeZone')).toBe('Asia/Kuala_Lumpur');
+    expect((await response.json()).pagination.totalFiltered).toBe(1);
+    await expect(row).toBeVisible();
+
+    const utcResponse = waitForSearch('15 Nov');
+    await search.fill('15 Nov');
+    expect((await (await utcResponse).json()).pagination.totalFiltered).toBe(0);
+    await expect(row).toHaveCount(0);
+  });
+});
