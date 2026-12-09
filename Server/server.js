@@ -27,7 +27,7 @@ const vehiclesRoutes = require('./routes/vehicles')
 const authRoutes = require('./routes/auth')
 const exportRoutes = require('./routes/export')
 const { initSqliteStorage } = require('./sqlite_storage')
-const { calculateTripMetrics, knownSpeed, knownGpsSpeed, validGps, createTripMetricsAccumulator } = require('./trip_calculations')
+const { calculateTripMetrics, knownSpeed, knownGpsSpeed, validGps, MAX_INTERVAL_MS, createTripMetricsAccumulator } = require('./trip_calculations')
 
 // Read the expected API key from the environment at module load.
 // We deliberately do NOT provide a default: shipping a literal
@@ -984,6 +984,24 @@ function speedValue(record) {
 
 function rpmValue(record) {
   return Number(record.rpm) || 0
+}
+
+function detectSeriesGaps(records, gapThresholdMs = MAX_INTERVAL_MS, maxGaps = 2000) {
+  const gaps = []
+  let gapCount = 0
+  let prevTs = null
+  for (const record of records) {
+    const ts = Number(record?.timestamp)
+    if (!Number.isFinite(ts)) continue
+    if (prevTs !== null && ts - prevTs > gapThresholdMs) {
+      gapCount++
+      if (gaps.length < maxGaps) {
+        gaps.push({ start: prevTs, end: ts })
+      }
+    }
+    prevTs = ts
+  }
+  return { gaps, gapCount, gapThresholdMs }
 }
 
 // Deterministic peak-preserving reduction for chart data. Every bucket offers
@@ -2600,6 +2618,37 @@ fastify.get('/api/telemetry/series', async (request, reply) => {
   const rawPoints = request.query?.points === undefined ? '750' : String(request.query.points)
   const parsedPoints = parseStrictQueryInteger(rawPoints, 'points', { min: 1, max: 2000 })
   if (parsedPoints.error) return reply.status(400).send({ error: parsedPoints.error })
+  const includeGaps = request.query?.includeGaps === '1' || request.query?.includeGaps === 'true'
+
+  if (includeGaps) {
+    if (sqliteStorage) {
+      const result = sqliteStorage.getSeriesWithGaps(
+        parsedStart.value,
+        parsedEnd.value,
+        vehicle,
+        vehicleScope(request.auth),
+        parsedPoints.value,
+        MAX_INTERVAL_MS
+      )
+      return reply.send({
+        records: result.records,
+        gaps: result.gaps,
+        gapCount: result.gapCount,
+        gapThresholdMs: result.gapThresholdMs
+      })
+    }
+    const records = telemetryDataStore.filter(record =>
+      record.timestamp >= parsedStart.value && record.timestamp <= parsedEnd.value &&
+      recordIsVisibleToScope(record, request.auth, vehicle))
+    records.sort(chronologicalRecordCompare)
+    const gapInfo = detectSeriesGaps(records, MAX_INTERVAL_MS)
+    return reply.send({
+      records: downsampleTelemetrySeries(records, parsedPoints.value),
+      gaps: gapInfo.gaps,
+      gapCount: gapInfo.gapCount,
+      gapThresholdMs: gapInfo.gapThresholdMs
+    })
+  }
 
   let records
   if (sqliteStorage) {
@@ -2879,6 +2928,7 @@ module.exports = {
   DEVICES_PATH,
   VEHICLES_PATH,
   downsampleTelemetrySeries,
+  detectSeriesGaps,
   refreshTelemetrySequenceIndexForTesting,
   getLastChangesInspectedRows: () => lastChangesInspectedRows,
   replaceArrayContents,

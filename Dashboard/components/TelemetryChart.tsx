@@ -15,9 +15,13 @@ import DataFreshness, { STALE_THRESHOLD_MS } from './DataFreshness';
 import MetricSummary from './MetricSummary';
 import EmptyState from './EmptyState';
 import {
+  buildElapsedTimeSeries,
+  computeNumericAxisDomain,
+  formatClockTick,
   isPlausibleCaptureTimestamp,
   resolveKnownGpsSpeed,
-  selectCurrentTelemetrySample
+  selectCurrentTelemetrySample,
+  TELEMETRY_GAP_BREAK_MS
 } from '../utils/telemetry';
 
 export interface TelemetryData {
@@ -99,13 +103,32 @@ const FuelEconomyCard = ({ value, rate, timestamp, connectionOk }: {
   );
 };
 
+interface MapViewport {
+  center: [number, number];
+  zoom: number;
+}
+
 interface MapProps {
   latitude: number;
   longitude: number;
   routeData: TelemetryData[];
+  autoFollow: boolean;
+  onPauseFollow: () => void;
+  onResumeFollow: () => void;
+  initialView: MapViewport | null;
+  onViewportChange: (view: MapViewport) => void;
 }
 
-const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
+const DynamicLeafletMap = ({
+  latitude,
+  longitude,
+  routeData,
+  autoFollow,
+  onPauseFollow,
+  onResumeFollow,
+  initialView,
+  onViewportChange
+}: MapProps) => {
   const routeCoords = useMemo(() => {
     return routeData
       .filter(p => typeof p.latitude === 'number' && typeof p.longitude === 'number' && Number.isFinite(p.latitude) && Number.isFinite(p.longitude) && p.latitude !== 0 && p.longitude !== 0)
@@ -117,6 +140,37 @@ const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
   const markerRef = useRef<any>(null);
   const polylineRef = useRef<any>(null);
   const [loaded, setLoaded] = useState(false);
+  const autoFollowRef = useRef(autoFollow);
+  autoFollowRef.current = autoFollow;
+  const programmaticMoveRef = useRef(false);
+  const latestCoordsRef = useRef<[number, number] | null>(null);
+  const initialViewRef = useRef(initialView);
+  initialViewRef.current = initialView;
+  const onPauseFollowRef = useRef(onPauseFollow);
+  onPauseFollowRef.current = onPauseFollow;
+  const onViewportChangeRef = useRef(onViewportChange);
+  onViewportChangeRef.current = onViewportChange;
+
+  const pauseAutoFollow = useCallback(() => {
+    autoFollowRef.current = false;
+    onPauseFollowRef.current();
+  }, []);
+
+  const handleResumeFollow = useCallback(() => {
+    autoFollowRef.current = true;
+    onResumeFollow();
+    const map = mapInstanceRef.current;
+    const coords = latestCoordsRef.current;
+    if (map && coords) {
+      programmaticMoveRef.current = true;
+      try {
+        map.panTo(coords, { animate: false });
+      } catch (_) {
+      } finally {
+        programmaticMoveRef.current = false;
+      }
+    }
+  }, [onResumeFollow]);
 
   useEffect(() => {
     if (!document.getElementById('leaflet-css')) {
@@ -154,16 +208,44 @@ const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
     if (!loaded || !mapContainerRef.current) return;
     if (typeof latitude !== 'number' || typeof longitude !== 'number' || !Number.isFinite(latitude) || !Number.isFinite(longitude) || (latitude === 0 && longitude === 0)) return;
 
+    latestCoordsRef.current = [latitude, longitude];
     const L = (window as any).L;
     if (!L) return;
 
     if (!mapInstanceRef.current) {
+      programmaticMoveRef.current = true;
       try {
+        const preservedView = !autoFollowRef.current ? initialViewRef.current : null;
+        const startCenter: [number, number] = preservedView ? preservedView.center : [latitude, longitude];
+        const startZoom = preservedView ? preservedView.zoom : 15;
         const map = L.map(mapContainerRef.current, {
           zoomControl: true,
           attributionControl: false
-        }).setView([latitude, longitude], 15);
+        }).setView(startCenter, startZoom);
         mapInstanceRef.current = map;
+
+        if (typeof map.on === 'function') {
+          map.on('dragstart', () => {
+            if (!programmaticMoveRef.current) {
+              pauseAutoFollow();
+            }
+          });
+          map.on('moveend zoomend', () => {
+            if (
+              !programmaticMoveRef.current &&
+              typeof map.getCenter === 'function' &&
+              typeof map.getZoom === 'function'
+            ) {
+              const center = map.getCenter();
+              if (center && typeof center.lat === 'number' && typeof center.lng === 'number') {
+                onViewportChangeRef.current({
+                  center: [center.lat, center.lng],
+                  zoom: map.getZoom(),
+                });
+              }
+            }
+          });
+        }
 
         L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
           maxZoom: 19,
@@ -184,13 +266,16 @@ const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
           opacity: 0.85
         }).addTo(map);
 
-        if (routeCoords.length > 1) {
+        if (autoFollowRef.current && routeCoords.length > 1) {
           const bounds = polylineRef.current.getBounds();
           if (bounds && bounds.isValid && bounds.isValid()) {
             map.fitBounds(bounds, { padding: [24, 24], animate: false });
           }
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        programmaticMoveRef.current = false;
+      }
     } else {
       const map = mapInstanceRef.current;
       const marker = markerRef.current;
@@ -199,10 +284,17 @@ const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
       try {
         if (marker) marker.setLatLng([latitude, longitude]);
         if (polyline) polyline.setLatLngs(routeCoords);
-        map.panTo([latitude, longitude], { animate: false });
+        if (autoFollowRef.current) {
+          programmaticMoveRef.current = true;
+          try {
+            map.panTo([latitude, longitude], { animate: false });
+          } finally {
+            programmaticMoveRef.current = false;
+          }
+        }
       } catch (_) {}
     }
-  }, [loaded, latitude, longitude, routeCoords]);
+  }, [loaded, latitude, longitude, routeCoords, pauseAutoFollow]);
 
   useEffect(() => {
     return () => {
@@ -217,10 +309,47 @@ const DynamicLeafletMap = ({ latitude, longitude, routeData }: MapProps) => {
   }, []);
 
   return (
-    <div ref={mapContainerRef} style={{ width: '100%', height: '100%', minHeight: '260px', borderRadius: 'var(--radius-sm)', background: 'var(--surface-inset)' }}>
+    <div
+      style={{ position: 'relative', width: '100%', height: '100%', minHeight: '260px', borderRadius: 'var(--radius-sm)', overflow: 'hidden', background: 'var(--surface-inset)' }}
+      onKeyDown={(e) => {
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+          pauseAutoFollow();
+        }
+      }}
+    >
+      <div ref={mapContainerRef} style={{ width: '100%', height: '100%', minHeight: '260px' }} />
       {!loaded && (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
+        <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
           Loading Map Layers...
+        </div>
+      )}
+      {loaded && (
+        <div className="map-follow-controls">
+          {autoFollow ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              aria-pressed="true"
+              onClick={pauseAutoFollow}
+              style={{ padding: '0.3rem 0.65rem', fontSize: '0.75rem', background: 'var(--header-bg)' }}
+            >
+              Following vehicle
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleResumeFollow}
+                style={{ padding: '0.3rem 0.65rem', fontSize: '0.75rem' }}
+              >
+                Resume follow
+              </button>
+              <span className="visually-hidden" role="status" aria-live="polite">
+                Map auto-follow paused
+              </span>
+            </>
+          )}
         </div>
       )}
     </div>
@@ -232,9 +361,20 @@ export default function TelemetryDashboard() {
   const [data, setData] = useState<TelemetryData[]>([]);
   const [currentPlausible, setCurrentPlausible] = useState<TelemetryData | null>(null);
   const [changesSupported, setChangesSupported] = useState<boolean | null>(null);
-  const [activeChartTab, setActiveChartTab] = useState<'sync' | 'thermal' | 'load'>('sync');
+  const [activeChartTab, setActiveChartTab] = useState<'sync' | 'thermal' | 'load' | 'table'>('sync');
   const [connectionOk, setConnectionOk] = useState(true);
   const [showSecondarySignals, setShowSecondarySignals] = useState(false);
+  const [mapAutoFollow, setMapAutoFollow] = useState(true);
+  const lastMapViewRef = useRef<MapViewport | null>(null);
+
+  const handlePauseMapFollow = useCallback(() => setMapAutoFollow(false), []);
+  const handleResumeMapFollow = useCallback(() => {
+    lastMapViewRef.current = null;
+    setMapAutoFollow(true);
+  }, []);
+  const handleMapViewportChange = useCallback((view: MapViewport) => {
+    lastMapViewRef.current = view;
+  }, []);
 
   const recordsRef = useRef<globalThis.Map<string, TelemetryData>>(new globalThis.Map());
   const currentPlausibleRef = useRef<TelemetryData | null>(null);
@@ -330,6 +470,8 @@ export default function TelemetryDashboard() {
     setCurrentPlausible(null);
     setData([]);
     setConnectionOk(true);
+    setMapAutoFollow(true);
+    lastMapViewRef.current = null;
   }, [activeVehicleId]);
 
   const pollTelemetry = useCallback(async (signal: AbortSignal) => {
@@ -422,6 +564,26 @@ export default function TelemetryDashboard() {
   }, 15000, [activeVehicleId, fetchLatest], telemetryEnabled && changesSupported === true && waitingForValidReading);
 
   const latestTimestamp = rawLatest?.timestamp ?? null;
+
+  const plausibleRecords = useMemo(
+    () => data.filter(record => isPlausibleCaptureTimestamp(record.timestamp)),
+    [data]
+  );
+
+  const chartSeries = useMemo(
+    () => buildElapsedTimeSeries(plausibleRecords, { gapThresholdMs: TELEMETRY_GAP_BREAK_MS }),
+    [plausibleRecords]
+  );
+
+  const chartTimeDomain = useMemo(
+    () => computeNumericAxisDomain(chartSeries.points.map(point => point.timestamp), 15_000),
+    [chartSeries]
+  );
+
+  const tableRecords = useMemo(
+    () => [...plausibleRecords].sort((a, b) => b.timestamp - a.timestamp).slice(0, 100),
+    [plausibleRecords]
+  );
 
   const latest: TelemetryData = {
     timestamp: rawLatest?.timestamp ?? 0,
@@ -691,7 +853,11 @@ export default function TelemetryDashboard() {
               Recorded Signal Window
             </h2>
             <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-              {data.length > 0 ? `${data.length} samples · up to 2,000 points bounded` : 'Awaiting samples'}
+              {plausibleRecords.length > 0
+                ? `${plausibleRecords.length} samples · elapsed time${chartSeries.gapCount > 0 ? ` · ${chartSeries.gapCount} upload ${chartSeries.gapCount === 1 ? 'gap' : 'gaps'}` : ''}`
+                : data.length > 0
+                ? 'Waiting for valid capture timestamps'
+                : 'Awaiting samples'}
             </span>
           </div>
 
@@ -704,7 +870,7 @@ export default function TelemetryDashboard() {
               onClick={() => setActiveChartTab('sync')}
               style={{ padding: '0.3rem 0.65rem', fontSize: '0.8rem' }}
             >
-              Speed & RPM
+              Speed &amp; RPM
             </button>
             <button
               type="button"
@@ -722,7 +888,16 @@ export default function TelemetryDashboard() {
               onClick={() => setActiveChartTab('load')}
               style={{ padding: '0.3rem 0.65rem', fontSize: '0.8rem' }}
             >
-              Load & Pressure
+              Load &amp; Pressure
+            </button>
+            <button
+              type="button"
+              className={`nav-link ${activeChartTab === 'table' ? 'active' : ''}`}
+              aria-pressed={activeChartTab === 'table'}
+              onClick={() => setActiveChartTab('table')}
+              style={{ padding: '0.3rem 0.65rem', fontSize: '0.8rem' }}
+            >
+              Readings Table
             </button>
           </div>
         </div>
@@ -734,6 +909,44 @@ export default function TelemetryDashboard() {
             description="Pair your Android app, connect its OBD adapter, and verify the first upload. Recorded charts appear here once measurements arrive."
             action={<Link href="/pair" className="btn-primary">Pair head unit</Link>}
           />
+        ) : plausibleRecords.length === 0 ? (
+          <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            No valid readings available yet.
+          </div>
+        ) : activeChartTab === 'table' ? (
+          <div className="readings-table-scroll" tabIndex={0} role="region" aria-label="Recorded telemetry readings table">
+            <table className="readings-data-table">
+              <caption className="visually-hidden">Recorded telemetry readings ordered newest first</caption>
+              <thead className="sticky-table-head">
+                <tr>
+                  <th scope="col">Time</th>
+                  <th scope="col">Speed (km/h)</th>
+                  <th scope="col">GPS (km/h)</th>
+                  <th scope="col">RPM</th>
+                  <th scope="col">Coolant (°C)</th>
+                  <th scope="col">Voltage (V)</th>
+                  <th scope="col">Est. km/L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tableRecords.map((row, idx) => {
+                  const knownGps = resolveKnownGpsSpeed(row);
+                  const knownEconomy = formatFuelEconomyKmL(row.estimatedFuelEconomyKmL);
+                  return (
+                    <tr key={`${row.timestamp}-${idx}`}>
+                      <th scope="row">{row.timeLabel || formatClockTick(row.timestamp)}</th>
+                      <td>{typeof row.speed === 'number' && Number.isFinite(row.speed) ? Math.round(row.speed) : 'N/A'}</td>
+                      <td>{knownGps !== null ? Math.round(knownGps) : 'N/A'}</td>
+                      <td>{typeof row.rpm === 'number' && Number.isFinite(row.rpm) ? Math.round(row.rpm).toLocaleString() : 'N/A'}</td>
+                      <td>{typeof row.coolantTemp === 'number' && Number.isFinite(row.coolantTemp) ? Math.round(row.coolantTemp) : 'N/A'}</td>
+                      <td>{typeof row.voltage === 'number' && Number.isFinite(row.voltage) ? row.voltage.toFixed(1) : 'N/A'}</td>
+                      <td>{knownEconomy ?? 'N/A'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         ) : activeChartTab === 'sync' ? (
           /* Stacked Synchronized Speed and RPM Charts */
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -749,12 +962,34 @@ export default function TelemetryDashboard() {
               </div>
               <div style={{ height: '170px', width: '100%' }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} syncId="telemetry-readings" margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
+                  <LineChart data={chartSeries.points} syncId="telemetry-readings" margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
-                    <XAxis dataKey="timeLabel" stroke="var(--text-muted)" fontSize={11} minTickGap={40} hide />
+                    <XAxis
+                      dataKey="timestamp"
+                      type="number"
+                      scale="time"
+                      domain={chartTimeDomain}
+                      tickFormatter={formatClockTick}
+                      stroke="var(--text-muted)"
+                      fontSize={11}
+                      minTickGap={36}
+                      hide
+                    />
                     <YAxis stroke="var(--text-muted)" fontSize={11} domain={[0, 'auto']} />
-                    <Tooltip contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }} />
-                    <Line type="monotone" dataKey="speed" name="Speed (km/h)" stroke="var(--chart-1)" dot={false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
+                    <Tooltip
+                      labelFormatter={(val) => typeof val === 'number' ? formatClockTick(val) : String(val)}
+                      contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="speed"
+                      name="Speed (km/h)"
+                      stroke="var(--chart-1)"
+                      dot={plausibleRecords.length <= 1 ? { r: 3 } : false}
+                      strokeWidth={2}
+                      connectNulls={false}
+                      isAnimationActive={false}
+                    />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
@@ -772,12 +1007,33 @@ export default function TelemetryDashboard() {
               </div>
               <div style={{ height: '170px', width: '100%' }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} syncId="telemetry-readings" margin={{ top: 5, right: 10, left: -10, bottom: 0 }}>
+                  <LineChart data={chartSeries.points} syncId="telemetry-readings" margin={{ top: 5, right: 10, left: -10, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
-                    <XAxis dataKey="timeLabel" stroke="var(--text-muted)" fontSize={11} minTickGap={40} />
+                    <XAxis
+                      dataKey="timestamp"
+                      type="number"
+                      scale="time"
+                      domain={chartTimeDomain}
+                      tickFormatter={formatClockTick}
+                      stroke="var(--text-muted)"
+                      fontSize={11}
+                      minTickGap={36}
+                    />
                     <YAxis stroke="var(--text-muted)" fontSize={11} domain={[0, 'auto']} />
-                    <Tooltip contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }} />
-                    <Line type="monotone" dataKey="rpm" name="Engine RPM" stroke="var(--chart-2)" dot={false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
+                    <Tooltip
+                      labelFormatter={(val) => typeof val === 'number' ? formatClockTick(val) : String(val)}
+                      contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="rpm"
+                      name="Engine RPM"
+                      stroke="var(--chart-2)"
+                      dot={plausibleRecords.length <= 1 ? { r: 3 } : false}
+                      strokeWidth={2}
+                      connectNulls={false}
+                      isAnimationActive={false}
+                    />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
@@ -787,15 +1043,27 @@ export default function TelemetryDashboard() {
           /* Thermal Signals Chart */
           <div style={{ height: '320px', width: '100%' }}>
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={data} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+              <LineChart data={chartSeries.points} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
-                <XAxis dataKey="timeLabel" stroke="var(--text-muted)" fontSize={11} minTickGap={40} />
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  scale="time"
+                  domain={chartTimeDomain}
+                  tickFormatter={formatClockTick}
+                  stroke="var(--text-muted)"
+                  fontSize={11}
+                  minTickGap={36}
+                />
                 <YAxis stroke="var(--text-muted)" fontSize={11} unit="°C" />
-                <Tooltip contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }} />
+                <Tooltip
+                  labelFormatter={(val) => typeof val === 'number' ? formatClockTick(val) : String(val)}
+                  contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }}
+                />
                 <Legend wrapperStyle={{ fontSize: '12px' }} />
-                <Line type="monotone" dataKey="coolantTemp" name="Coolant (°C)" stroke="var(--chart-1)" dot={false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
-                <Line type="monotone" dataKey="ambientTemp" name="Ambient (°C)" stroke="var(--chart-2)" dot={false} strokeWidth={1.5} connectNulls={false} isAnimationActive={false} />
-                <Line type="monotone" dataKey="iat" name="Intake Air (°C)" stroke="var(--chart-4)" dot={false} strokeWidth={1.5} connectNulls={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="coolantTemp" name="Coolant (°C)" stroke="var(--chart-1)" dot={plausibleRecords.length <= 1 ? { r: 3 } : false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="ambientTemp" name="Ambient (°C)" stroke="var(--chart-2)" dot={plausibleRecords.length <= 1 ? { r: 3 } : false} strokeWidth={1.5} connectNulls={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="iat" name="Intake Air (°C)" stroke="var(--chart-4)" dot={plausibleRecords.length <= 1 ? { r: 3 } : false} strokeWidth={1.5} connectNulls={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>
@@ -803,16 +1071,28 @@ export default function TelemetryDashboard() {
           /* Load & Pressure Chart */
           <div style={{ height: '320px', width: '100%' }}>
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={data} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+              <LineChart data={chartSeries.points} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
-                <XAxis dataKey="timeLabel" stroke="var(--text-muted)" fontSize={11} minTickGap={40} />
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  scale="time"
+                  domain={chartTimeDomain}
+                  tickFormatter={formatClockTick}
+                  stroke="var(--text-muted)"
+                  fontSize={11}
+                  minTickGap={36}
+                />
                 <YAxis yAxisId="left" stroke="var(--text-muted)" fontSize={11} unit="%" />
                 <YAxis yAxisId="right" orientation="right" stroke="var(--text-muted)" fontSize={11} unit=" kPa" />
-                <Tooltip contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }} />
+                <Tooltip
+                  labelFormatter={(val) => typeof val === 'number' ? formatClockTick(val) : String(val)}
+                  contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }}
+                />
                 <Legend wrapperStyle={{ fontSize: '12px' }} />
-                <Line yAxisId="left" type="monotone" dataKey="engineLoad" name="Engine Load (%)" stroke="var(--chart-1)" dot={false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
-                <Line yAxisId="left" type="monotone" dataKey="throttlePos" name="Throttle (%)" stroke="var(--chart-2)" dot={false} strokeWidth={1.5} connectNulls={false} isAnimationActive={false} />
-                <Line yAxisId="right" type="monotone" dataKey="map" name="Manifold Pressure (kPa)" stroke="var(--chart-3)" dot={false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
+                <Line yAxisId="left" type="monotone" dataKey="engineLoad" name="Engine Load (%)" stroke="var(--chart-1)" dot={plausibleRecords.length <= 1 ? { r: 3 } : false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
+                <Line yAxisId="left" type="monotone" dataKey="throttlePos" name="Throttle (%)" stroke="var(--chart-2)" dot={plausibleRecords.length <= 1 ? { r: 3 } : false} strokeWidth={1.5} connectNulls={false} isAnimationActive={false} />
+                <Line yAxisId="right" type="monotone" dataKey="map" name="Manifold Pressure (kPa)" stroke="var(--chart-3)" dot={plausibleRecords.length <= 1 ? { r: 3 } : false} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>
@@ -825,7 +1105,7 @@ export default function TelemetryDashboard() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <MapIcon size={16} color="var(--accent-cyan)" />
             <h2 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
-              Location & Route Preview
+              Location &amp; Route Preview
             </h2>
           </div>
           {hasGps && (
@@ -846,7 +1126,17 @@ export default function TelemetryDashboard() {
 
         {hasGps ? (
           <div style={{ height: '260px', width: '100%', borderRadius: 'var(--radius-sm)', overflow: 'hidden' }}>
-            <DynamicLeafletMap latitude={latest.latitude!} longitude={latest.longitude!} routeData={data} />
+            <DynamicLeafletMap
+              key={activeVehicleId}
+              latitude={latest.latitude!}
+              longitude={latest.longitude!}
+              routeData={plausibleRecords}
+              autoFollow={mapAutoFollow}
+              onPauseFollow={handlePauseMapFollow}
+              onResumeFollow={handleResumeMapFollow}
+              initialView={lastMapViewRef.current}
+              onViewportChange={handleMapViewportChange}
+            />
           </div>
         ) : (
           <div style={{

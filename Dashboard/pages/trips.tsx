@@ -3,7 +3,16 @@ import Head from 'next/head';
 import { apiFetch, isAbortError } from '../api';
 import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { useVehicle } from '../context/VehicleContext';
-import { resolveKnownGpsSpeed } from '../utils/telemetry';
+import {
+  buildElapsedTimeSeries,
+  computeNumericAxisDomain,
+  detectTelemetryGaps,
+  formatClockTick,
+  formatElapsedTick,
+  resolveKnownGpsSpeed,
+  TELEMETRY_GAP_BREAK_MS,
+  type TelemetryGapBoundary
+} from '../utils/telemetry';
 import TripRouteMap from '../components/TripRouteMap';
 import type { GpsPoint } from '../components/TripRouteMap';
 import Pagination from '../components/Pagination';
@@ -127,10 +136,15 @@ export default function TripsDashboard() {
   const [selectedDrive, setSelectedDrive] = useState<DriveSession | null>(null);
   const [selectedDrivePoints, setSelectedDrivePoints] = useState<any[]>([]);
   const [selectedDriveRoutePoints, setSelectedDriveRoutePoints] = useState<GpsPoint[]>([]);
+  const [selectedDriveGaps, setSelectedDriveGaps] = useState<TelemetryGapBoundary[] | null>(null);
+  const [selectedDriveGapCount, setSelectedDriveGapCount] = useState<number | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailLoaded, setDetailLoaded] = useState(false);
   const [detailError, setDetailError] = useState(false);
   const [detailSection, setDetailSection] = useState<'summary' | 'route' | 'signals'>('summary');
+  const [signalsViewMode, setSignalsViewMode] = useState<'chart' | 'table'>('chart');
   const driveAbortRef = useRef<AbortController | null>(null);
+  const selectedDriveIdRef = useRef<string | number | null>(null);
 
   const activeVehicleIdRef = useRef(activeVehicleId);
   activeVehicleIdRef.current = activeVehicleId;
@@ -149,11 +163,16 @@ export default function TripsDashboard() {
     drivesReqIdRef.current++;
     leaderboardReqIdRef.current++;
     driveAbortRef.current?.abort();
+    selectedDriveIdRef.current = null;
     setSelectedDrive(null);
     setSelectedDrivePoints([]);
     setSelectedDriveRoutePoints([]);
+    setSelectedDriveGaps(null);
+    setSelectedDriveGapCount(null);
     setDetailLoading(false);
+    setDetailLoaded(false);
     setDetailError(false);
+    setSignalsViewMode('chart');
     setDrivesLoading(true);
     setDrivesLoaded(false);
     setDrivesError('');
@@ -174,34 +193,50 @@ export default function TripsDashboard() {
     };
   }, []);
 
-  const handleDriveClick = async (drive: DriveSession) => {
+  const handleDriveClick = (drive: DriveSession) => {
+    driveAbortRef.current?.abort();
+    selectedDriveIdRef.current = drive.id;
+    setSelectedDrive(drive);
+    setSelectedDrivePoints([]);
+    setSelectedDriveRoutePoints([]);
+    setSelectedDriveGaps(null);
+    setSelectedDriveGapCount(null);
+    setDetailLoaded(false);
+    setDetailLoading(false);
+    setDetailError(false);
+    setDetailSection('summary');
+    setSignalsViewMode('chart');
+  };
+
+  const loadDriveTelemetry = async (drive: DriveSession) => {
     driveAbortRef.current?.abort();
     const controller = new AbortController();
     driveAbortRef.current = controller;
     const reqVehicle = activeVehicleId;
     const reqGen = vehicleGenerationRef.current;
+    const reqDriveId = drive.id;
     const isCurrentDetail = () =>
       !controller.signal.aborted &&
       activeVehicleIdRef.current === reqVehicle &&
       vehicleGenerationRef.current === reqGen &&
-      driveAbortRef.current === controller;
+      driveAbortRef.current === controller &&
+      selectedDriveIdRef.current === reqDriveId;
 
-    setSelectedDrive(drive);
-    setSelectedDrivePoints([]);
-    setSelectedDriveRoutePoints([]);
     setDetailLoading(true);
     setDetailError(false);
-    setDetailSection('summary');
 
     try {
+      let usedHistoryFallback = false;
       let res = await apiFetch(buildUrl('/api/telemetry/series', {
         start: drive.startTime,
         end: drive.endTime,
         points: MAX_DETAIL_CHART_POINTS,
+        includeGaps: 1,
         vehicle: drive.vehicleId
       }), { signal: controller.signal });
 
       if (res.status === 404 || res.status === 501) {
+        usedHistoryFallback = true;
         res = await apiFetch(buildUrl('/api/telemetry/history', {
           start: drive.startTime,
           end: drive.endTime,
@@ -214,26 +249,69 @@ export default function TripsDashboard() {
       if (!isCurrentDetail()) return;
 
       const records: any[] = Array.isArray(data) ? data : (Array.isArray(data?.records) ? data.records : []);
-      const rawPoints = [...records].sort((left, right) => Number(left.timestamp) - Number(right.timestamp));
-      const transformed = rawPoints.map((d: any) => ({
-        time: new Date(d.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        speed: typeof d.speed === 'number' && Number.isFinite(d.speed) ? d.speed : resolveKnownGpsSpeed(d),
-        rpm: typeof d.rpm === 'number' && Number.isFinite(d.rpm) ? d.rpm : null
-      }));
+      const rawPoints = [...records]
+        .filter((d: any) => typeof Number(d?.timestamp) === 'number' && Number.isFinite(Number(d?.timestamp)))
+        .sort((left, right) => Number(left.timestamp) - Number(right.timestamp));
+      const transformed = rawPoints.map((d: any) => {
+        const ts = Number(d.timestamp);
+        return {
+          timestamp: ts,
+          time: formatClockTick(ts),
+          speed: typeof d.speed === 'number' && Number.isFinite(d.speed) ? d.speed : resolveKnownGpsSpeed(d),
+          rpm: typeof d.rpm === 'number' && Number.isFinite(d.rpm) ? d.rpm : null
+        };
+      });
+
+      let gaps: TelemetryGapBoundary[] = [];
+      let gapCount = 0;
+      if (!Array.isArray(data) && Array.isArray(data?.gaps)) {
+        gaps = data.gaps.filter(
+          (g: any): g is TelemetryGapBoundary =>
+            typeof g?.start === 'number' &&
+            typeof g?.end === 'number' &&
+            Number.isFinite(g.start) &&
+            Number.isFinite(g.end) &&
+            g.end > g.start
+        );
+        gapCount = typeof data.gapCount === 'number' && Number.isFinite(data.gapCount)
+          ? data.gapCount
+          : gaps.length;
+      } else if (usedHistoryFallback) {
+        gaps = detectTelemetryGaps(transformed, TELEMETRY_GAP_BREAK_MS);
+        gapCount = gaps.length;
+      } else if (drive.summary?.quality?.gapCount === 0) {
+        gaps = [];
+        gapCount = 0;
+      } else if (transformed.length < MAX_DETAIL_CHART_POINTS) {
+        gaps = detectTelemetryGaps(transformed, TELEMETRY_GAP_BREAK_MS);
+        gapCount = gaps.length;
+      }
+
+      setSelectedDriveGaps(gaps);
+      setSelectedDriveGapCount(gapCount);
       setSelectedDrivePoints(decimateChartPoints(transformed, MAX_DETAIL_CHART_POINTS));
       setSelectedDriveRoutePoints(decimateChartPoints(rawPoints, MAX_DETAIL_MAP_POINTS).map((point: any) => ({
         latitude: point.latitude,
         longitude: point.longitude
       })));
+      setDetailLoaded(true);
     } catch (err) {
       if (isCurrentDetail() && !isAbortError(err)) {
         console.error('Failed to load trip telemetry details:', err);
+        setDetailLoaded(false);
         setDetailError(true);
       }
     } finally {
       if (isCurrentDetail()) {
         setDetailLoading(false);
       }
+    }
+  };
+
+  const handleDetailSectionChange = (section: 'summary' | 'route' | 'signals') => {
+    setDetailSection(section);
+    if ((section === 'route' || section === 'signals') && selectedDrive && !detailLoaded && !detailLoading) {
+      void loadDriveTelemetry(selectedDrive);
     }
   };
 
@@ -422,6 +500,23 @@ export default function TripsDashboard() {
     }
   };
 
+  const tripChartSeries = useMemo(() => buildElapsedTimeSeries(selectedDrivePoints, {
+    gapThresholdMs: TELEMETRY_GAP_BREAK_MS,
+    startTimeMs: selectedDrive?.startTime,
+    gaps: selectedDriveGaps,
+    gapCount: selectedDriveGapCount
+  }), [selectedDrivePoints, selectedDrive?.startTime, selectedDriveGaps, selectedDriveGapCount]);
+
+  const tripElapsedDomain = useMemo(
+    () => computeNumericAxisDomain(tripChartSeries.points.map(point => point.elapsedSec), 10),
+    [tripChartSeries]
+  );
+
+  const tripTablePoints = useMemo(() => {
+    const valid = tripChartSeries.points.filter(point => !point.isGapBreak);
+    return decimateChartPoints(valid, 200);
+  }, [tripChartSeries]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       <Head>
@@ -434,56 +529,11 @@ export default function TripsDashboard() {
         subtitle="Recorded drive intervals, distance coverage, fuel estimates, and route tracking."
       />
 
-      {/* Summary Cards */}
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
-        gap: '0.85rem'
-      }}>
-        <div className="glass-panel-static metric-summary-card">
-          <div className="metric-summary-header">
-            <span className="metric-summary-label">Total Trips</span>
-            <Calendar size={16} color="var(--accent-cyan)" />
-          </div>
-          <div className="metric-summary-value">{drivesLoaded ? totalTrips : '—'}</div>
-          <div className="metric-summary-subtext">Segmented drive sessions</div>
-        </div>
-
-        <div className="glass-panel-static metric-summary-card">
-          <div className="metric-summary-header">
-            <span className="metric-summary-label">Total Distance</span>
-            <Navigation size={16} color="var(--accent-cyan)" />
-          </div>
-          <div className="metric-summary-value">{drivesLoaded ? formatTripMetric(totalDistance, 2, 'km') : '—'}</div>
-          <div className="metric-summary-subtext">Across covered intervals; gaps excluded</div>
-        </div>
-
-        <div className="glass-panel-static metric-summary-card">
-          <div className="metric-summary-header">
-            <span className="metric-summary-label">Best Estimated Trip Economy</span>
-            <Fuel size={16} color="var(--accent-green)" />
-          </div>
-          <div className="metric-summary-value">
-            {leaderboardLoaded ? <>{bestEfficiency > 0 ? bestEfficiency.toFixed(2) : 'N/A'} {bestEfficiency > 0 && <small className="metric-summary-unit">km/L</small>}</> : '—'}
-          </div>
-          <div className="metric-summary-subtext">Server-qualified efficiency leaderboard</div>
-        </div>
-
-        <div className="glass-panel-static metric-summary-card">
-          <div className="metric-summary-header">
-            <span className="metric-summary-label">Longest Trip</span>
-            <TrendingUp size={16} color="var(--accent-cyan)" />
-          </div>
-          <div className="metric-summary-value">{drivesLoaded ? formatTripMetric(longestTrip, 2, 'km') : '—'}</div>
-          <div className="metric-summary-subtext">Single longest recorded journey</div>
-        </div>
-      </div>
-
-      {/* Main Grid: History Table & Leaderboard */}
-      <section className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }} aria-label="Trip history">
+      {/* Journey History First (Mobile & Desktop) */}
+      <section className="glass-panel trips-history-section" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }} aria-label="Trip history">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Clock size={18} color="var(--accent-cyan)" />
+            <Clock size={18} color="var(--accent-cyan)" aria-hidden="true" />
             <h2 style={{ fontSize: '1.05rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
               Journey History
             </h2>
@@ -497,9 +547,9 @@ export default function TripsDashboard() {
           </div>
 
           {/* Search & Date Range Filters */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
-            <div style={{ position: 'relative', width: 'min(100%, 220px)' }}>
-              <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap', maxWidth: '100%' }}>
+            <div style={{ position: 'relative', width: 'min(100%, 220px)', minWidth: 0 }}>
+              <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} aria-hidden="true" />
               <input
                 type="text"
                 placeholder="Search trip ID, date, distance..."
@@ -511,7 +561,7 @@ export default function TripsDashboard() {
               />
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', maxWidth: '100%' }}>
               <label htmlFor="trip-start-date" style={{ fontSize: '0.75rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
                 From:
               </label>
@@ -521,7 +571,7 @@ export default function TripsDashboard() {
                 value={startDate}
                 onChange={e => { setStartDate(e.target.value); setPage(1); }}
                 className="form-input"
-                style={{ width: 'auto', padding: '0.35rem 0.5rem', fontSize: '0.775rem' }}
+                style={{ width: 'auto', maxWidth: '100%', padding: '0.35rem 0.5rem', fontSize: '0.775rem' }}
                 aria-label="Filter trips by start date"
               />
               <label htmlFor="trip-end-date" style={{ fontSize: '0.75rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
@@ -533,7 +583,7 @@ export default function TripsDashboard() {
                 value={endDate}
                 onChange={e => { setEndDate(e.target.value); setPage(1); }}
                 className="form-input"
-                style={{ width: 'auto', padding: '0.35rem 0.5rem', fontSize: '0.775rem' }}
+                style={{ width: 'auto', maxWidth: '100%', padding: '0.35rem 0.5rem', fontSize: '0.775rem' }}
                 aria-label="Filter trips by end date"
               />
               {(startDate || endDate) && (
@@ -621,80 +671,82 @@ export default function TripsDashboard() {
             No trips matching {searchQuery ? `"${searchQuery}"` : 'the selected date range'}.
           </div>
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.825rem' }}>
-              <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-muted)' }}>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Trip ID</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Date & Time</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Duration</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Distance</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Est. Fuel</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Est. Economy</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500 }}>Coverage</th>
-                  <th style={{ padding: '0.65rem 0.5rem', fontWeight: 500, textAlign: 'right' }}>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {paginatedDrives.map(drive => {
-                  const startStr = new Date(drive.startTime).toLocaleDateString([], {
-                    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
-                  });
-                  return (
-                    <tr
-                      key={drive.id}
-                      onClick={() => handleDriveClick(drive)}
-                      style={{ borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
-                    >
-                      <td style={{ padding: '0.75rem 0.5rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                        <strong>Drive #{drive.id}</strong>
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', color: 'var(--text-secondary)' }}>
-                        {startStr}
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', fontVariantNumeric: 'tabular-nums' }}>
-                        {drive.summary.durationMin} mins
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', fontVariantNumeric: 'tabular-nums' }}>
-                        <div>{formatTripMetric(drive.summary.distanceKm, 2, 'km')}</div>
-                        <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                          {distanceLabel(drive.summary.distanceSource)}
-                        </div>
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', fontVariantNumeric: 'tabular-nums' }}>
-                        {formatTripMetric(drive.summary.estimatedFuelUsedLitres, 3, 'L')}
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
-                        <div>{formatTripMetric(economyValue(drive.summary), 2, 'km/L')}</div>
-                        <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                          {economyLabel(drive.summary)}
-                        </div>
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', fontSize: '0.75rem' }}>
-                        <div>Fuel {coverageLabel(drive.summary.quality?.fuelCoverageRatio)}</div>
-                        <div style={{ color: 'var(--text-muted)' }}>
-                          Economy {coverageLabel(drive.summary.quality?.economyCoverageRatio)}
-                        </div>
-                      </td>
-                      <td style={{ padding: '0.75rem 0.5rem', textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem' }}
-                          aria-label={`View details for drive #${drive.id}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDriveClick(drive);
-                          }}
-                        >
-                          View details
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <>
+            <div className="table-scroll-region trips-table-container" tabIndex={0} role="region" aria-label="Journey history table">
+              <table className="trips-history-table">
+                <caption className="visually-hidden">Recorded trip history</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" className="trips-col-id">Trip ID</th>
+                    <th scope="col" className="trips-col-date">Date &amp; Time</th>
+                    <th scope="col" className="trips-col-duration">Duration</th>
+                    <th scope="col" className="trips-col-distance">Distance</th>
+                    <th scope="col" className="trips-col-fuel trips-desktop-only">Est. Fuel</th>
+                    <th scope="col" className="trips-col-economy">Est. Economy</th>
+                    <th scope="col" className="trips-col-coverage trips-desktop-only">Coverage</th>
+                    <th scope="col" className="trips-col-action">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paginatedDrives.map(drive => {
+                    const startStr = new Date(drive.startTime).toLocaleDateString([], {
+                      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+                    });
+                    return (
+                      <tr
+                        key={drive.id}
+                        onClick={() => handleDriveClick(drive)}
+                      >
+                        <th scope="row" className="trips-col-id" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                          <strong>Drive #{drive.id}</strong>
+                        </th>
+                        <td className="trips-col-date" style={{ color: 'var(--text-secondary)' }}>
+                          {startStr}
+                        </td>
+                        <td className="trips-col-duration" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {drive.summary.durationMin} mins
+                        </td>
+                        <td className="trips-col-distance" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          <div>{formatTripMetric(drive.summary.distanceKm, 2, 'km')}</div>
+                          <div className="trips-cell-sub">
+                            {distanceLabel(drive.summary.distanceSource)}
+                          </div>
+                        </td>
+                        <td className="trips-col-fuel trips-desktop-only" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {formatTripMetric(drive.summary.estimatedFuelUsedLitres, 3, 'L')}
+                        </td>
+                        <td className="trips-col-economy" style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
+                          <div>{formatTripMetric(economyValue(drive.summary), 2, 'km/L')}</div>
+                          <div className="trips-cell-sub">
+                            {economyLabel(drive.summary)}
+                          </div>
+                        </td>
+                        <td className="trips-col-coverage trips-desktop-only" style={{ fontSize: '0.75rem' }}>
+                          <div>Fuel {coverageLabel(drive.summary.quality?.fuelCoverageRatio)}</div>
+                          <div style={{ color: 'var(--text-muted)' }}>
+                            Economy {coverageLabel(drive.summary.quality?.economyCoverageRatio)}
+                          </div>
+                        </td>
+                        <td className="trips-col-action">
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem' }}
+                            aria-label={`View details for drive #${drive.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDriveClick(drive);
+                            }}
+                          >
+                            View details
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
 
             {/* Pagination Controls */}
             <div style={{ marginTop: '0.85rem' }}>
@@ -707,12 +759,57 @@ export default function TripsDashboard() {
                 itemLabel="trips"
               />
             </div>
-          </div>
+          </>
         )}
       </section>
 
+      {/* Summary Cards */}
+      <div className="trips-summary-grid" style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
+        gap: '0.85rem'
+      }}>
+        <div className="glass-panel-static metric-summary-card">
+          <div className="metric-summary-header">
+            <span className="metric-summary-label">Total Trips</span>
+            <Calendar size={16} color="var(--accent-cyan)" aria-hidden="true" />
+          </div>
+          <div className="metric-summary-value">{drivesLoaded ? totalTrips : '—'}</div>
+          <div className="metric-summary-subtext">Segmented drive sessions</div>
+        </div>
+
+        <div className="glass-panel-static metric-summary-card">
+          <div className="metric-summary-header">
+            <span className="metric-summary-label">Total Distance</span>
+            <Navigation size={16} color="var(--accent-cyan)" aria-hidden="true" />
+          </div>
+          <div className="metric-summary-value">{drivesLoaded ? formatTripMetric(totalDistance, 2, 'km') : '—'}</div>
+          <div className="metric-summary-subtext">Across covered intervals; gaps excluded</div>
+        </div>
+
+        <div className="glass-panel-static metric-summary-card">
+          <div className="metric-summary-header">
+            <span className="metric-summary-label">Best Estimated Trip Economy</span>
+            <Fuel size={16} color="var(--accent-green)" aria-hidden="true" />
+          </div>
+          <div className="metric-summary-value">
+            {leaderboardLoaded ? <>{bestEfficiency > 0 ? bestEfficiency.toFixed(2) : 'N/A'} {bestEfficiency > 0 && <small className="metric-summary-unit">km/L</small>}</> : '—'}
+          </div>
+          <div className="metric-summary-subtext">Server-qualified efficiency leaderboard</div>
+        </div>
+
+        <div className="glass-panel-static metric-summary-card">
+          <div className="metric-summary-header">
+            <span className="metric-summary-label">Longest Trip</span>
+            <TrendingUp size={16} color="var(--accent-cyan)" aria-hidden="true" />
+          </div>
+          <div className="metric-summary-value">{drivesLoaded ? formatTripMetric(longestTrip, 2, 'km') : '—'}</div>
+          <div className="metric-summary-subtext">Single longest recorded journey</div>
+        </div>
+      </div>
+
       {/* Visual Analytics & Leaderboard Grid */}
-      <div style={{
+      <div className="trips-secondary-grid" style={{
         display: 'grid',
         gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
         gap: '1rem'
@@ -948,7 +1045,14 @@ export default function TripsDashboard() {
         isOpen={selectedDrive !== null}
         onClose={() => {
           driveAbortRef.current?.abort();
+          selectedDriveIdRef.current = null;
           setSelectedDrive(null);
+          setSelectedDriveGaps(null);
+          setSelectedDriveGapCount(null);
+          setDetailLoaded(false);
+          setDetailLoading(false);
+          setDetailError(false);
+          setSignalsViewMode('chart');
         }}
         title={selectedDrive ? `Trip Details - Drive #${selectedDrive.id}` : ''}
         description={selectedDrive ? new Date(selectedDrive.startTime).toLocaleString() : undefined}
@@ -962,7 +1066,7 @@ export default function TripsDashboard() {
                 type="button"
                 className={`nav-link ${detailSection === 'summary' ? 'active' : ''}`}
                 aria-pressed={detailSection === 'summary'}
-                onClick={() => setDetailSection('summary')}
+                onClick={() => handleDetailSectionChange('summary')}
                 style={{ padding: '0.3rem 0.75rem', fontSize: '0.8rem' }}
               >
                 Summary & Estimates
@@ -971,7 +1075,7 @@ export default function TripsDashboard() {
                 type="button"
                 className={`nav-link ${detailSection === 'route' ? 'active' : ''}`}
                 aria-pressed={detailSection === 'route'}
-                onClick={() => setDetailSection('route')}
+                onClick={() => handleDetailSectionChange('route')}
                 style={{ padding: '0.3rem 0.75rem', fontSize: '0.8rem' }}
               >
                 Route Map
@@ -980,7 +1084,7 @@ export default function TripsDashboard() {
                 type="button"
                 className={`nav-link ${detailSection === 'signals' ? 'active' : ''}`}
                 aria-pressed={detailSection === 'signals'}
-                onClick={() => setDetailSection('signals')}
+                onClick={() => handleDetailSectionChange('signals')}
                 style={{ padding: '0.3rem 0.75rem', fontSize: '0.8rem' }}
               >
                 Speed & RPM Profile
@@ -988,79 +1092,214 @@ export default function TripsDashboard() {
             </div>
 
             {/* Metrics Content (Retains all exact strings required by tests) */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px 36px', color: 'var(--text-primary)', fontSize: '0.85rem' }}>
-              <div>
-                <strong style={{ color: 'var(--text-secondary)' }}>Duration:</strong> {selectedDrive.summary.durationMin} mins<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Distance:</strong> {formatTripMetric(selectedDrive.summary.distanceKm, 2, 'km')} ({distanceLabel(selectedDrive.summary.distanceSource)})<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Safety Score:</strong> {selectedDrive.summary.driverScore ?? 'N/A'}/100
-              </div>
-              <div>
-                <strong style={{ color: 'var(--text-secondary)' }}>Avg Speed:</strong> {formatTripMetric(selectedDrive.summary.avgSpeed, 2, 'km/h')}<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Max Speed:</strong> {typeof selectedDrive.summary?.maxSpeed === 'number' ? `${selectedDrive.summary.maxSpeed.toFixed(2)} km/h` : 'N/A'}<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Estimated Fuel Used:</strong> {formatTripMetric(selectedDrive.summary.estimatedFuelUsedLitres, 3, 'L')}<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Estimated Economy:</strong> {formatTripMetric(economyValue(selectedDrive.summary), 2, 'km/L')} ({economyLabel(selectedDrive.summary)})<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Recorded Idling:</strong> {formatTripMetric(selectedDrive.summary.idleSeconds, 0, 'seconds')}<br/>
-                <strong style={{ color: 'var(--text-secondary)' }}>Estimated Idle Fuel:</strong> {formatTripMetric(selectedDrive.summary.estimatedIdleFuelLitres, 3, 'L')}
-              </div>
-              <div>
-                <strong style={{ color: 'var(--text-secondary)' }}>Data Coverage:</strong><br/>
-                Fuel {coverageLabel(selectedDrive.summary.quality?.fuelCoverageRatio)} · Economy {coverageLabel(selectedDrive.summary.quality?.economyCoverageRatio)}<br/>
-                Distance {coverageLabel(selectedDrive.summary.quality?.distanceCoverageRatio)} · Idle state {coverageLabel(selectedDrive.summary.quality?.idleStateCoverageRatio)}<br/>
-                Idle fuel {coverageLabel(selectedDrive.summary.quality?.idleFuelCoverageRatio)} · Long gaps {selectedDrive.summary.quality?.gapCount ?? 'N/A'}<br/>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'block', marginTop: '4px' }}>
-                  Legacy tank estimate: {formatTripMetric(selectedDrive.summary.fuelEfficiencyKmL, 2, 'km/L')} · {formatTripMetric(selectedDrive.summary.fuelUsedPercent, 1, '%')} level drop (unvalidated)
-                </span>
-              </div>
-            </div>
-
-            <p style={{ fontSize: '0.775rem', color: 'var(--text-muted)', lineHeight: 1.45, margin: 0 }}>
-              Petrol fuel use is estimated from recorded airflow. Totals cover usable recorded periods and exclude long gaps. Economy compares distance and fuel from the same recorded periods. Idling counts while the engine runs and the car is nearly stationary. Missing data stays unavailable.
-            </p>
-
-            {/* Route Map Section */}
-            <div style={{ display: detailSection === 'route' || detailSection === 'summary' ? 'block' : 'none' }}>
-              <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.5rem' }}>Trip Route</h3>
-              {detailLoading ? (
-                <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading trip route...</div>
-              ) : (
-                <TripRouteMap
-                  points={selectedDriveRoutePoints}
-                  startLocation={selectedDrive.summary.startLocation}
-                  endLocation={selectedDrive.summary.endLocation}
-                />
-              )}
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.35rem' }}>
-                Route follows recorded GPS samples and may be approximate on long trips.
-              </p>
-            </div>
-
-            {/* Keep the profile mounted so switching detail sections retains its selected time window. */}
-            <div style={{ display: detailSection === 'signals' || detailSection === 'summary' ? 'block' : 'none' }}>
-              <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.5rem' }}>Speed & RPM Profile</h3>
-              {detailLoading ? (
-                <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading telemetry points...</div>
-              ) : detailError ? (
-                <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--accent-red)', fontSize: '0.85rem' }}>Trip telemetry could not be loaded.</div>
-              ) : selectedDrivePoints.length === 0 ? (
-                <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>No telemetry points available for this trip.</div>
-              ) : (
-                <div style={{ height: '280px', width: '100%' }}>
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={selectedDrivePoints}>
-                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
-                      <XAxis dataKey="time" stroke="var(--text-muted)" fontSize={11} minTickGap={30} />
-                      <YAxis yAxisId="left" stroke="var(--chart-1)" fontSize={11} unit=" km/h" />
-                      <YAxis yAxisId="right" orientation="right" stroke="var(--chart-2)" fontSize={11} />
-                      <Tooltip contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }} />
-                      <Legend wrapperStyle={{ fontSize: '12px' }} />
-                      <Brush dataKey="time" height={24} stroke="var(--chart-1)" fill="var(--surface-inset)" />
-                      <Line yAxisId="left" type="monotone" dataKey="speed" name="Speed (km/h)" connectNulls={false} stroke="var(--chart-1)" dot={false} strokeWidth={2} isAnimationActive={false} />
-                      <Line yAxisId="right" type="monotone" dataKey="rpm" name="RPM" connectNulls={false} stroke="var(--chart-2)" dot={false} strokeWidth={2} isAnimationActive={false} />
-                    </LineChart>
-                  </ResponsiveContainer>
+            {detailSection === 'summary' && (
+              <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px 36px', color: 'var(--text-primary)', fontSize: '0.85rem' }}>
+                  <div>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Duration:</strong> {selectedDrive.summary.durationMin} mins<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Distance:</strong> {formatTripMetric(selectedDrive.summary.distanceKm, 2, 'km')} ({distanceLabel(selectedDrive.summary.distanceSource)})<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Safety Score:</strong> {selectedDrive.summary.driverScore ?? 'N/A'}/100
+                  </div>
+                  <div>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Avg Speed:</strong> {formatTripMetric(selectedDrive.summary.avgSpeed, 2, 'km/h')}<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Max Speed:</strong> {typeof selectedDrive.summary?.maxSpeed === 'number' ? `${selectedDrive.summary.maxSpeed.toFixed(2)} km/h` : 'N/A'}<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Estimated Fuel Used:</strong> {formatTripMetric(selectedDrive.summary.estimatedFuelUsedLitres, 3, 'L')}<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Estimated Economy:</strong> {formatTripMetric(economyValue(selectedDrive.summary), 2, 'km/L')} ({economyLabel(selectedDrive.summary)})<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Recorded Idling:</strong> {formatTripMetric(selectedDrive.summary.idleSeconds, 0, 'seconds')}<br/>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Estimated Idle Fuel:</strong> {formatTripMetric(selectedDrive.summary.estimatedIdleFuelLitres, 3, 'L')}
+                  </div>
+                  <div>
+                    <strong style={{ color: 'var(--text-secondary)' }}>Data Coverage:</strong><br/>
+                    Fuel {coverageLabel(selectedDrive.summary.quality?.fuelCoverageRatio)} · Economy {coverageLabel(selectedDrive.summary.quality?.economyCoverageRatio)}<br/>
+                    Distance {coverageLabel(selectedDrive.summary.quality?.distanceCoverageRatio)} · Idle state {coverageLabel(selectedDrive.summary.quality?.idleStateCoverageRatio)}<br/>
+                    Idle fuel {coverageLabel(selectedDrive.summary.quality?.idleFuelCoverageRatio)} · Long gaps {selectedDrive.summary.quality?.gapCount ?? 'N/A'}<br/>
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'block', marginTop: '4px' }}>
+                      Legacy tank estimate: {formatTripMetric(selectedDrive.summary.fuelEfficiencyKmL, 2, 'km/L')} · {formatTripMetric(selectedDrive.summary.fuelUsedPercent, 1, '%')} level drop (unvalidated)
+                    </span>
+                  </div>
                 </div>
-              )}
-            </div>
+
+                <p style={{ fontSize: '0.775rem', color: 'var(--text-muted)', lineHeight: 1.45, margin: 0 }}>
+                  Petrol fuel use is estimated from recorded airflow. Totals cover usable recorded periods and exclude long gaps. Economy compares distance and fuel from the same recorded periods. Idling counts while the engine runs and the car is nearly stationary. Missing data stays unavailable.
+                </p>
+              </>
+            )}
+
+            {/* Route Map Section (lazy-loaded on tab selection) */}
+            {detailSection === 'route' && (
+              <div>
+                <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.5rem' }}>Trip Route</h3>
+                {detailLoading ? (
+                  <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading trip route...</div>
+                ) : detailError ? (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: '1rem',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--accent-red-bg)',
+                      border: '1px solid var(--accent-red)',
+                      color: 'var(--accent-red)',
+                      fontSize: '0.85rem',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      flexWrap: 'wrap'
+                    }}
+                  >
+                    <span>Trip route could not be loaded.</span>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void loadDriveTelemetry(selectedDrive)}
+                      style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : (
+                  <TripRouteMap
+                    points={selectedDriveRoutePoints}
+                    startLocation={selectedDrive.summary.startLocation}
+                    endLocation={selectedDrive.summary.endLocation}
+                  />
+                )}
+                <p style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.35rem' }}>
+                  Route follows recorded GPS samples and may be approximate on long trips.
+                </p>
+              </div>
+            )}
+
+            {/* Speed & RPM Profile (lazy-loaded on tab selection; stays mounted once opened or while active) */}
+            {(detailSection === 'signals' || detailLoaded) && (
+              <div style={{ display: detailSection === 'signals' ? 'block' : 'none' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.65rem' }}>
+                  <div>
+                    <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>Speed &amp; RPM Profile</h3>
+                    {tripChartSeries.gapCount > 0 && (
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                        Elapsed time · {tripChartSeries.gapCount} upload {tripChartSeries.gapCount === 1 ? 'gap' : 'gaps'} shown as breaks
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '4px', background: 'var(--surface-inset)', padding: '3px', borderRadius: 'var(--radius-sm)' }}>
+                    <button
+                      type="button"
+                      className={`nav-link ${signalsViewMode === 'chart' ? 'active' : ''}`}
+                      aria-pressed={signalsViewMode === 'chart'}
+                      onClick={() => setSignalsViewMode('chart')}
+                      style={{ padding: '0.25rem 0.6rem', fontSize: '0.76rem' }}
+                    >
+                      Chart
+                    </button>
+                    <button
+                      type="button"
+                      className={`nav-link ${signalsViewMode === 'table' ? 'active' : ''}`}
+                      aria-pressed={signalsViewMode === 'table'}
+                      onClick={() => setSignalsViewMode('table')}
+                      style={{ padding: '0.25rem 0.6rem', fontSize: '0.76rem' }}
+                    >
+                      Readings Table
+                    </button>
+                  </div>
+                </div>
+
+                {detailLoading ? (
+                  <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading telemetry points...</div>
+                ) : detailError ? (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: '1rem',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--accent-red-bg)',
+                      border: '1px solid var(--accent-red)',
+                      color: 'var(--accent-red)',
+                      fontSize: '0.85rem',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      flexWrap: 'wrap'
+                    }}
+                  >
+                    <span>Trip telemetry could not be loaded.</span>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void loadDriveTelemetry(selectedDrive)}
+                      style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : selectedDrivePoints.length === 0 ? (
+                  <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>No telemetry points available for this trip.</div>
+                ) : signalsViewMode === 'chart' ? (
+                  <div style={{ height: '280px', width: '100%' }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={tripChartSeries.points}>
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--chart-grid)" />
+                        <XAxis
+                          dataKey="elapsedSec"
+                          type="number"
+                          domain={tripElapsedDomain}
+                          tickFormatter={formatElapsedTick}
+                          stroke="var(--text-muted)"
+                          fontSize={11}
+                          minTickGap={36}
+                        />
+                        <YAxis yAxisId="left" stroke="var(--chart-1)" fontSize={11} unit=" km/h" />
+                        <YAxis yAxisId="right" orientation="right" stroke="var(--chart-2)" fontSize={11} />
+                        <Tooltip
+                          labelFormatter={(val) =>
+                            typeof val === 'number' && Number.isFinite(val)
+                              ? `+${formatElapsedTick(val)} (${formatClockTick(selectedDrive.startTime + val * 1000)})`
+                              : String(val)
+                          }
+                          contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', color: 'var(--text-primary)', borderRadius: 'var(--radius-sm)', fontSize: '12px' }}
+                        />
+                        <Legend wrapperStyle={{ fontSize: '12px' }} />
+                        <Brush
+                          dataKey="elapsedSec"
+                          tickFormatter={formatElapsedTick}
+                          height={24}
+                          stroke="var(--chart-1)"
+                          fill="var(--surface-inset)"
+                        />
+                        <Line yAxisId="left" type="monotone" dataKey="speed" name="Speed (km/h)" connectNulls={false} stroke="var(--chart-1)" dot={false} strokeWidth={2} isAnimationActive={false} />
+                        <Line yAxisId="right" type="monotone" dataKey="rpm" name="RPM" connectNulls={false} stroke="var(--chart-2)" dot={false} strokeWidth={2} isAnimationActive={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                ) : (
+                  <div className="readings-table-scroll" tabIndex={0} role="region" aria-label="Trip telemetry readings table">
+                    <table className="readings-data-table">
+                      <caption className="visually-hidden">Trip speed and RPM readings by elapsed time</caption>
+                      <thead className="sticky-table-head">
+                        <tr>
+                          <th scope="col">Elapsed</th>
+                          <th scope="col">Time</th>
+                          <th scope="col">Speed (km/h)</th>
+                          <th scope="col">RPM</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tripTablePoints.map((point, idx) => (
+                          <tr key={`${point.timestamp}-${idx}`}>
+                            <th scope="row">+{formatElapsedTick(point.elapsedSec)}</th>
+                            <td>{point.time || formatClockTick(point.timestamp)}</td>
+                            <td>{typeof point.speed === 'number' && Number.isFinite(point.speed) ? Math.round(point.speed) : 'N/A'}</td>
+                            <td>{typeof point.rpm === 'number' && Number.isFinite(point.rpm) ? Math.round(point.rpm).toLocaleString() : 'N/A'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </Dialog>

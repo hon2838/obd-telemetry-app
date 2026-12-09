@@ -74,6 +74,8 @@ for (const scenario of ['covered', 'missing', 'zero', 'legacy'] as const) {
     await expect(modal).toContainText('Recorded Idling');
     await expect(modal).toContainText('same recorded periods');
     await expect(modal).toContainText('Missing data stays unavailable');
+    await expect(modal).toContainText('Legacy tank estimate');
+    await modal.getByRole('button', { name: 'Speed & RPM Profile', exact: true }).click();
     await expect(modal.locator('.recharts-line')).toHaveCount(2);
     // Recharts retains the SVG path elements for all-null series, but leaves
     // their drawing data empty. A DOM count cannot distinguish absent values
@@ -81,7 +83,6 @@ for (const scenario of ['covered', 'missing', 'zero', 'legacy'] as const) {
     const curves = modal.locator('.recharts-line-curve');
     await expect(curves).toHaveCount(2);
     await expect.poll(() => curves.evaluateAll(paths => paths.map(path => path.getAttribute('d') || ''))).toEqual(['', '']);
-    await expect(modal).toContainText('Legacy tank estimate');
     if (scenario === 'covered') await page.screenshot({ path: 'test-results/trip-covered-estimates.png', fullPage: true });
     if (scenario === 'zero') {
       // The same chart must draw real zero samples; this ensures the null-path
@@ -89,6 +90,7 @@ for (const scenario of ['covered', 'missing', 'zero', 'legacy'] as const) {
       for (const record of detailRecords) { record.speed = 0; record.rpm = 0; }
       await modal.locator('button').first().click();
       await row.click();
+      await modal.getByRole('button', { name: 'Speed & RPM Profile', exact: true }).click();
       await expect(modal.locator('.recharts-line')).toHaveCount(2);
       await expect.poll(() => modal.locator('.recharts-line-curve').evaluateAll(paths =>
         paths.filter(path => (path.getAttribute('d') || '').trim().startsWith('M')).length)).toBe(2);

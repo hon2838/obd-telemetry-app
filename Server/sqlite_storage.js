@@ -394,6 +394,13 @@ function initSqliteStorage(sqlitePath) {
       return { records, nextCursor, hasMore, inspected };
     },
     getSeries(start, end, requestedVehicleId = null, authorizedScope = null, pointLimit = null) {
+      return this._computeSeries(start, end, requestedVehicleId, authorizedScope, pointLimit).records;
+    },
+    getSeriesWithGaps(start, end, requestedVehicleId = null, authorizedScope = null, pointLimit = null, gapThresholdMs = 30_000) {
+      return this._computeSeries(start, end, requestedVehicleId, authorizedScope, pointLimit, { includeGaps: true, gapThresholdMs });
+    },
+    _computeSeries(start, end, requestedVehicleId = null, authorizedScope = null, pointLimit = null, { includeGaps = false, gapThresholdMs = 30_000 } = {}) {
+      const MAX_SERIES_GAPS = 2000;
       const scope = buildScopeClause(requestedVehicleId, authorizedScope);
       if (pointLimit === null || pointLimit === undefined || !Number.isInteger(pointLimit) || pointLimit <= 0) {
         const sql = `
@@ -402,7 +409,24 @@ function initSqliteStorage(sqlitePath) {
           ORDER BY timestamp ASC, ingest_seq ASC
         `;
         const rows = db.prepare(sql).all(...scope.params, start, end);
-        return rows.map(rowToRecord);
+        const records = rows.map(rowToRecord);
+        const gaps = [];
+        let gapCount = 0;
+        if (includeGaps) {
+          let prevTs = null;
+          for (const rec of records) {
+            const ts = Number(rec.timestamp);
+            if (!Number.isFinite(ts)) continue;
+            if (prevTs !== null && ts - prevTs > gapThresholdMs) {
+              gapCount++;
+              if (gaps.length < MAX_SERIES_GAPS) {
+                gaps.push({ start: prevTs, end: ts });
+              }
+            }
+            prevTs = ts;
+          }
+        }
+        return { records, gaps, gapCount, gapThresholdMs };
       }
 
       // Bounded streaming downsampling matching downsampleTelemetrySeries bit-for-bit
@@ -413,7 +437,7 @@ function initSqliteStorage(sqlitePath) {
 
       // Pass 1 (lightweight scalar scan):
       const scalarSql = `
-        SELECT speed, gps_speed, gps_speed_valid, rpm FROM telemetry
+        SELECT timestamp, speed, gps_speed, gps_speed_valid, rpm FROM telemetry
         WHERE ${scope.where} AND timestamp >= ? AND timestamp <= ?
         ORDER BY timestamp ASC, ingest_seq ASC
       `;
@@ -423,9 +447,24 @@ function initSqliteStorage(sqlitePath) {
       let maxSpeedIdx = 0, maxSpeedVal = 0;
       let minRpmIdx = 0, minRpmVal = 0;
       let maxRpmIdx = 0, maxRpmVal = 0;
+      const gaps = [];
+      let gapCount = 0;
+      let prevTs = null;
 
       try {
         for (const row of scalarIter) {
+          if (includeGaps) {
+            const ts = Number(row.timestamp);
+            if (Number.isFinite(ts)) {
+              if (prevTs !== null && ts - prevTs > gapThresholdMs) {
+                gapCount++;
+                if (gaps.length < MAX_SERIES_GAPS) {
+                  gaps.push({ start: prevTs, end: ts });
+                }
+              }
+              prevTs = ts;
+            }
+          }
           const sp = rawSpeedValue(row);
           const rpm = rawRpmValue(row);
           if (N === 0) {
@@ -445,7 +484,7 @@ function initSqliteStorage(sqlitePath) {
         if (typeof scalarIter.return === 'function') scalarIter.return();
       }
 
-      if (N === 0) return [];
+      if (N === 0) return { records: [], gaps, gapCount, gapThresholdMs };
 
       // Pass 2:
       if (N <= pointLimit) {
@@ -463,7 +502,7 @@ function initSqliteStorage(sqlitePath) {
         } finally {
           if (typeof fullIter.return === 'function') fullIter.return();
         }
-        return records;
+        return { records, gaps, gapCount, gapThresholdMs };
       }
 
       if (pointLimit === 1) {
@@ -474,7 +513,7 @@ function initSqliteStorage(sqlitePath) {
           LIMIT 1
         `;
         const row = db.prepare(sql).get(...scope.params, start, end);
-        return row ? [rowToRecord(row)] : [];
+        return { records: row ? [rowToRecord(row)] : [], gaps, gapCount, gapThresholdMs };
       }
 
       if (pointLimit === 2) {
@@ -495,7 +534,7 @@ function initSqliteStorage(sqlitePath) {
         const records = [];
         if (firstRow) records.push(rowToRecord(firstRow));
         if (lastRow && (!firstRow || lastRow.id !== firstRow.id)) records.push(rowToRecord(lastRow));
-        return records;
+        return { records, gaps, gapCount, gapThresholdMs };
       }
 
       const mandatory = new Set([0, N - 1, minSpeedIdx, maxSpeedIdx, minRpmIdx, maxRpmIdx]);
@@ -593,10 +632,11 @@ function initSqliteStorage(sqlitePath) {
             const bScore = Math.max(Math.abs(recSpeed(bRec)), Math.abs(recRpm(bRec)));
             return bScore - aScore || a - b;
           });
-        return endpointIndexes
+        const records = endpointIndexes
           .concat(remainingIndexes.slice(0, pointLimit - endpointIndexes.length))
           .sort((a, b) => a - b)
           .map(idx => retainedByIndex.get(idx));
+        return { records, gaps, gapCount, gapThresholdMs };
       }
 
       const remaining = pointLimit - selected.length;
@@ -610,7 +650,12 @@ function initSqliteStorage(sqlitePath) {
           return bScore - aScore || a - b;
         });
       selected.push(...ranked.slice(0, remaining));
-      return selected.sort((a, b) => a - b).map(idx => retainedByIndex.get(idx));
+      return {
+        records: selected.sort((a, b) => a - b).map(idx => retainedByIndex.get(idx)),
+        gaps,
+        gapCount,
+        gapThresholdMs,
+      };
     },
     getHistory({ startTime = null, endTime = null, cutoff = null, cap = 50, pageOffset = 0, tailMode = true, requestedVehicleId = null, authorizedScope = null } = {}) {
       const scope = buildScopeClause(requestedVehicleId, authorizedScope);

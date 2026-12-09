@@ -421,6 +421,96 @@ describe('Bounded SQLite Telemetry Engine', () => {
     expect(result.getSeriesRecordCount).toBeLessThanOrEqual(5);
   });
 
+  test('F1: getSeriesWithGaps and /api/telemetry/series?includeGaps=1 report exact pre-downsampling gaps', () => {
+    const sqlitePath = path.join(tempDir, 'telemetry.sqlite');
+    const storage = initSqliteStorage(sqlitePath);
+    const baseTime = 1700000000000;
+    const records = [];
+
+    // Continuous 45-minute drive at 2s intervals (1351 captures, 0 real gaps)
+    for (let i = 0; i <= 1350; i++) {
+      records.push({
+        timestamp: baseTime + i * 2000,
+        vehicleId: 'continuous-car',
+        eventId: `cont-${i}`,
+        speed: 40 + (i % 45),
+        rpm: 1600 + (i % 1200),
+        ingestSeq: i + 1
+      });
+    }
+
+    // Drive with 2 real 60s upload gaps (1400 captures total)
+    let gapTs = baseTime + 5000000;
+    for (let i = 0; i < 1400; i++) {
+      if (i === 350 || i === 950) gapTs += 60000;
+      else if (i > 0) gapTs += 2000;
+      records.push({
+        timestamp: gapTs,
+        vehicleId: 'gapped-car',
+        eventId: `gap-${i}`,
+        speed: 35 + (i % 30),
+        rpm: 1500 + (i % 900),
+        ingestSeq: 2000 + i
+      });
+    }
+
+    storage.appendBatch(records);
+    storage.close();
+
+    const result = runServerProbe(tempDir, `
+      await fastify.inject({
+        method: 'POST', url: '/api/vehicles', headers: auth,
+        payload: { vehicleId: 'continuous-car', name: 'Continuous Car', tankLitres: 40 }
+      });
+      await fastify.inject({
+        method: 'POST', url: '/api/vehicles', headers: auth,
+        payload: { vehicleId: 'gapped-car', name: 'Gapped Car', tankLitres: 40 }
+      });
+      const contDirect = backend.sqliteStorage.getSeriesWithGaps(${baseTime}, ${baseTime + 2700000}, 'continuous-car', null, 750, 30000);
+      const contHttp = await fastify.inject({
+        method: 'GET',
+        url: '/api/telemetry/series?vehicle=continuous-car&start=${baseTime}&end=${baseTime + 2700000}&points=750&includeGaps=1',
+        headers: auth
+      });
+      const contArrayHttp = await fastify.inject({
+        method: 'GET',
+        url: '/api/telemetry/series?vehicle=continuous-car&start=${baseTime}&end=${baseTime + 2700000}&points=750',
+        headers: auth
+      });
+      const gapHttp = await fastify.inject({
+        method: 'GET',
+        url: '/api/telemetry/series?vehicle=gapped-car&start=${baseTime + 5000000}&end=${gapTs}&points=100&includeGaps=1',
+        headers: auth
+      });
+      process.stdout.write(JSON.stringify({
+        contDirectCount: contDirect.records.length,
+        contDirectGaps: contDirect.gapCount,
+        contHttpStatus: contHttp.statusCode,
+        contHttpBody: contHttp.json(),
+        contArrayIsArray: Array.isArray(contArrayHttp.json()),
+        contArrayLen: contArrayHttp.json().length,
+        gapHttpStatus: gapHttp.statusCode,
+        gapHttpBody: gapHttp.json()
+      }));
+    `);
+
+    expect(result.contDirectCount).toBeLessThanOrEqual(750);
+    expect(result.contDirectGaps).toBe(0);
+    expect(result.contHttpStatus).toBe(200);
+    expect(result.contHttpBody.records.length).toBeLessThanOrEqual(750);
+    expect(result.contHttpBody.gapCount).toBe(0);
+    expect(result.contHttpBody.gaps).toEqual([]);
+    expect(result.contArrayIsArray).toBe(true);
+    expect(result.contArrayLen).toBeLessThanOrEqual(750);
+
+    expect(result.gapHttpStatus).toBe(200);
+    expect(result.gapHttpBody.records.length).toBeLessThanOrEqual(100);
+    expect(result.gapHttpBody.gapCount).toBe(2);
+    expect(result.gapHttpBody.gaps).toHaveLength(2);
+    expect(result.gapHttpBody.gaps[0].end - result.gapHttpBody.gaps[0].start).toBe(60000);
+    expect(result.gapHttpBody.gaps[1].end - result.gapHttpBody.gaps[1].start).toBe(60000);
+  });
+
   test('F1: getChanges with empty scope inspects 0 rows while advancing nextCursor', () => {
     const sqlitePath = path.join(tempDir, 'telemetry.sqlite');
     const storage = initSqliteStorage(sqlitePath);

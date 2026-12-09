@@ -340,3 +340,57 @@ test('drive exports retain their formats while using streamed responses', async 
   expect(gpx.payload).toContain('</gpx>');
   expect(gpx.payload).not.toContain('undefined');
 });
+
+test('series includeGaps=1 reports pre-downsampling gaps accurately in JSON mode', async () => {
+  const start = 1710000000000;
+  // Continuous 50-point sequence at 2s intervals, downsampled to 10 points -> 0 gaps
+  for (let offset = 0; offset < 50; offset += 25) {
+    const chunk = Array.from({ length: 25 }, (_, j) => {
+      const idx = offset + j;
+      return {
+        timestamp: start + idx * 2000,
+        eventId: `json-cont-${idx}`,
+        speed: 30 + idx,
+        rpm: 1400 + idx * 10
+      };
+    });
+    expect((await fastify.inject({
+      method: 'POST', url: '/api/telemetry/batch', headers: auth, payload: chunk
+    })).statusCode).toBe(201);
+  }
+
+  const contRes = await fastify.inject({
+    method: 'GET',
+    url: `/api/telemetry/series?start=${start}&end=${start + 49 * 2000}&points=10&includeGaps=1`,
+    headers: auth
+  });
+  expect(contRes.statusCode).toBe(200);
+  const contBody = contRes.json();
+  expect(contBody.records.length).toBeLessThanOrEqual(10);
+  expect(contBody.gapCount).toBe(0);
+  expect(contBody.gaps).toEqual([]);
+
+  // Sequence with one real 60s gap downsampled to 8 points -> 1 exact gap
+  const gappedStart = start + 1_000_000;
+  let ts = gappedStart;
+  const gappedPayload = Array.from({ length: 30 }, (_, idx) => {
+    if (idx === 15) ts += 60000;
+    else if (idx > 0) ts += 2000;
+    return { timestamp: ts, eventId: `json-gap-${idx}`, speed: 40 + idx, rpm: 1800 };
+  });
+  expect((await fastify.inject({
+    method: 'POST', url: '/api/telemetry/batch', headers: auth, payload: gappedPayload
+  })).statusCode).toBe(201);
+
+  const gapRes = await fastify.inject({
+    method: 'GET',
+    url: `/api/telemetry/series?start=${gappedStart}&end=${ts}&points=8&includeGaps=1`,
+    headers: auth
+  });
+  expect(gapRes.statusCode).toBe(200);
+  const gapBody = gapRes.json();
+  expect(gapBody.records.length).toBeLessThanOrEqual(8);
+  expect(gapBody.gapCount).toBe(1);
+  expect(gapBody.gaps).toHaveLength(1);
+  expect(gapBody.gaps[0].end - gapBody.gaps[0].start).toBe(60000);
+});

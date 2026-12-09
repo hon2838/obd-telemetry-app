@@ -110,18 +110,29 @@ export default function Navigation() {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       const nextIndex = currentIndex < focusables.length - 1 ? currentIndex + 1 : 0;
-      focusables[nextIndex]?.focus();
+      const nextEl = focusables[nextIndex];
+      nextEl?.focus();
+      nextEl?.scrollIntoView?.({ block: 'nearest' });
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       const prevIndex = currentIndex > 0 ? currentIndex - 1 : focusables.length - 1;
-      focusables[prevIndex]?.focus();
+      const prevEl = focusables[prevIndex];
+      prevEl?.focus();
+      prevEl?.scrollIntoView?.({ block: 'nearest' });
     } else if (e.key === 'Home') {
       e.preventDefault();
       focusables[0]?.focus();
+      focusables[0]?.scrollIntoView?.({ block: 'nearest' });
     } else if (e.key === 'End') {
       e.preventDefault();
-      focusables[focusables.length - 1]?.focus();
+      const lastEl = focusables[focusables.length - 1];
+      lastEl?.focus();
+      lastEl?.scrollIntoView?.({ block: 'nearest' });
     }
+  };
+
+  const scrollFocusedIntoView = (e: React.FocusEvent<HTMLElement>) => {
+    (e.target as HTMLElement)?.scrollIntoView?.({ block: 'nearest' });
   };
 
   const handleSelectVehicle = (id: string) => {
@@ -181,6 +192,7 @@ export default function Navigation() {
                 id="vehicle-picker-dropdown"
                 className="vehicle-dropdown-menu"
                 aria-label="Select vehicle"
+                onFocusCapture={scrollFocusedIntoView}
                 onKeyDown={e => handleDropdownKeyDown(e, () => setVehicleMenuOpen(false), vehicleBtnRef)}
               >
                 <button
@@ -282,6 +294,7 @@ export default function Navigation() {
                 id="more-nav-dropdown"
                 className="more-dropdown-menu"
                 aria-label="Vehicle & management options"
+                onFocusCapture={scrollFocusedIntoView}
                 onKeyDown={e => handleDropdownKeyDown(e, () => setMoreMenuOpen(false), moreBtnRef)}
               >
                 <div className="dropdown-section-title">Vehicle Care</div>
@@ -412,6 +425,7 @@ export default function Navigation() {
             className="mobile-menu-btn"
             onClick={() => setMobileMenuOpen(prev => !prev)}
             aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-nav-drawer"
             aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
           >
             {mobileMenuOpen ? <X size={20} aria-hidden="true" /> : <Menu size={20} aria-hidden="true" />}
@@ -421,7 +435,12 @@ export default function Navigation() {
 
       {/* Accessible Mobile Navigation Drawer */}
       {mobileMenuOpen && (
-        <nav className="mobile-nav-drawer" aria-label="Mobile navigation">
+        <nav
+          id="mobile-nav-drawer"
+          className="mobile-nav-drawer"
+          aria-label="Mobile navigation"
+          onFocusCapture={scrollFocusedIntoView}
+        >
           <div className="mobile-nav-group">
             <div className="mobile-nav-caption">Primary</div>
             <Link
