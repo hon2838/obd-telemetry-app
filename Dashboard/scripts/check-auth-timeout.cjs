@@ -8,7 +8,9 @@ const ts = require('typescript');
 const { NextRequest } = require('next/server');
 
 async function main() {
+  let authMeHits = 0;
   const server = http.createServer((req, res) => {
+    authMeHits++;
     const cookie = req.headers.cookie;
     if (cookie === 'obd_session=slow') {
       const timer = setTimeout(() => {
@@ -33,21 +35,36 @@ async function main() {
   compiled.filename = filename;
   compiled.paths = Module._nodeModulePaths(path.dirname(filename));
   compiled._compile(output, filename);
-  const request = session => new NextRequest('https://dashboard.example/api/telemetry/latest', {
+  const request = (urlPath, session) => new NextRequest(`https://dashboard.example${urlPath}`, session ? {
     headers: { Cookie: `obd_session=${session}` },
-  });
+  } : undefined);
   try {
-    const slow = await compiled.exports.proxy(request('slow'));
-    assert.equal(slow.headers.get('x-middleware-next'), '1', 'A valid six-second auth response must proceed');
-    const invalid = await compiled.exports.proxy(request('invalid'));
-    assert.equal(invalid.status, 401, 'Invalid credentials must remain denied');
-    const unavailable = await compiled.exports.proxy(request('unavailable'));
-    assert.equal(unavailable.status, 503, 'Unavailable authentication must fail closed');
+    // Public-Fastify and HTML page routes keep full /api/auth/me gate + timeout handling
+    for (const gatedPath of ['/overview', '/api/agent/latest', '/api/drives/../agent/latest']) {
+      const slow = await compiled.exports.proxy(request(gatedPath, 'slow'));
+      assert.equal(slow.headers.get('x-middleware-next'), '1', `Slow valid session on ${gatedPath} must proceed`);
+      const invalid = await compiled.exports.proxy(request(gatedPath, 'invalid'));
+      assert.equal(invalid.status, gatedPath.startsWith('/api/') ? 401 : 307, `Invalid credentials on ${gatedPath} must remain denied`);
+      const unavailable = await compiled.exports.proxy(request(gatedPath, 'unavailable'));
+      assert.equal(unavailable.status, 503, `Unavailable auth on ${gatedPath} must fail closed`);
+    }
+
     const started = performance.now();
-    const stalled = await compiled.exports.proxy(request('stalled'));
+    const stalled = await compiled.exports.proxy(request('/api/agent/latest', 'stalled'));
     assert.equal(stalled.status, 503, 'A stalled authentication request must fail closed');
     assert.ok(performance.now() - started < 18000, 'Authentication must keep a bounded deadline');
-    console.log('Authentication timeout regression checks passed: slow valid session, denial, outage and stalled backend.');
+
+    // Known backend-protected API routes reject missing cookies locally and skip duplicate /api/auth/me hops
+    const hitsBefore = authMeHits;
+    const unauthProtected = await compiled.exports.proxy(request('/api/telemetry/latest', null));
+    assert.equal(unauthProtected.status, 401, 'Missing cookie on protected API route must return 401');
+    const directProtected = await compiled.exports.proxy(request('/api/telemetry/latest', 'slow'));
+    assert.equal(directProtected.headers.get('x-middleware-next'), '1', 'Known protected API route must forward directly');
+    const directOverview = await compiled.exports.proxy(request('/api/drives/overview', 'slow'));
+    assert.equal(directOverview.headers.get('x-middleware-next'), '1', 'Compact overview API route must forward directly');
+    assert.equal(authMeHits, hitsBefore, 'Known protected API routes must not make duplicate /api/auth/me calls');
+
+    console.log('Authentication timeout & protected-route trim checks passed.');
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

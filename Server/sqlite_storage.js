@@ -97,9 +97,18 @@ function initSqliteStorage(sqlitePath) {
 
   function ensureIngestSequences() {
     const hasIndex = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_telemetry_ingest_seq'").get());
+    const hasVehicleSeqIndex = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_telemetry_vehicle_ingest_seq'").get());
     if (hasIndex) {
       const needsRepair = Boolean(db.prepare('SELECT 1 FROM telemetry WHERE ingest_seq IS NULL OR ingest_seq <= 0 LIMIT 1').get());
-      if (!needsRepair) return 0;
+      if (!needsRepair) {
+        if (!hasVehicleSeqIndex) {
+          db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_telemetry_vehicle_ingest_seq
+              ON telemetry(vehicle_id, ingest_seq);
+          `);
+        }
+        return 0;
+      }
     }
     const rows = db.prepare('SELECT id, ingest_seq FROM telemetry ORDER BY id ASC').all();
     const seen = new Set();
@@ -126,6 +135,8 @@ function initSqliteStorage(sqlitePath) {
       db.exec(`
         CREATE UNIQUE INDEX IF NOT EXISTS idx_telemetry_ingest_seq
           ON telemetry(ingest_seq);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_vehicle_ingest_seq
+          ON telemetry(vehicle_id, ingest_seq);
       `);
       db.exec('COMMIT');
     } catch (err) {

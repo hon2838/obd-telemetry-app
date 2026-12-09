@@ -107,8 +107,33 @@ const economyValue = (summary: DriveSession['summary']) =>
 const economyLabel = (summary: DriveSession['summary']) =>
   summary.estimatedFuelEconomyKmL === undefined ? 'Legacy tank-level estimate' : 'Petrol estimate';
 
+function resolveTrendEconomy(
+  estimatedFuelEconomyKmL: number | null | undefined,
+  fuelEfficiencyKmL: number | null | undefined
+): number | null {
+  if (estimatedFuelEconomyKmL !== undefined) {
+    return typeof estimatedFuelEconomyKmL === 'number' && Number.isFinite(estimatedFuelEconomyKmL)
+      ? estimatedFuelEconomyKmL
+      : null;
+  }
+  return typeof fuelEfficiencyKmL === 'number' && Number.isFinite(fuelEfficiencyKmL) ? fuelEfficiencyKmL : null;
+}
+
+interface ServerDriveTotals {
+  totalTrips: number;
+  totalDistanceKm: number | null;
+  longestTripKm: number | null;
+}
+
+interface ServerTrendEntry {
+  startTime: number;
+  distanceKm: number | null;
+  estimatedFuelEconomyKmL?: number | null;
+  fuelEfficiencyKmL?: number | null;
+}
+
 export default function TripsDashboard() {
-  const { activeVehicleId, buildUrl } = useVehicle();
+  const { activeVehicleId, isLoading: vehiclesLoading, buildUrl } = useVehicle();
   const [drives, setDrives] = useState<DriveSession[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardData>({
     best_efficiency: [],
@@ -132,6 +157,10 @@ export default function TripsDashboard() {
   const [searchQuery, setSearchQuery] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [serverPaginated, setServerPaginated] = useState(false);
+  const [serverTotals, setServerTotals] = useState<ServerDriveTotals | null>(null);
+  const [serverTotalFiltered, setServerTotalFiltered] = useState(0);
+  const [serverTrend, setServerTrend] = useState<ServerTrendEntry[]>([]);
 
   const [selectedDrive, setSelectedDrive] = useState<DriveSession | null>(null);
   const [selectedDrivePoints, setSelectedDrivePoints] = useState<any[]>([]);
@@ -183,6 +212,10 @@ export default function TripsDashboard() {
     setLeaderboardStale(false);
     setPage(1);
     setDrives([]);
+    setServerPaginated(false);
+    setServerTotals(null);
+    setServerTotalFiltered(0);
+    setServerTrend([]);
     setLeaderboard({ best_efficiency: [], longest_distance: [], highest_speed: [], longest_duration: [] });
   }, [activeVehicleId]);
 
@@ -326,6 +359,7 @@ export default function TripsDashboard() {
     setError: React.Dispatch<React.SetStateAction<string>>;
     setStale: React.Dispatch<React.SetStateAction<boolean>>;
     onSuccess: (data: any) => void;
+    params?: Record<string, string | number | boolean | undefined | null>;
   }) => {
     const reqVehicle = activeVehicleId;
     const reqGen = vehicleGenerationRef.current;
@@ -341,7 +375,7 @@ export default function TripsDashboard() {
     }
 
     try {
-      const res = await apiFetch(buildUrl(options.path), { signal: options.signal });
+      const res = await apiFetch(buildUrl(options.path, options.params), { signal: options.signal });
       if (!res.ok) throw new Error(`${options.label} HTTP ${res.status}`);
       const data = await res.json();
       if (!isCurrent()) return;
@@ -365,18 +399,55 @@ export default function TripsDashboard() {
     }
   };
 
-  const fetchDrives = (signal?: AbortSignal) => runScopedFetch({
-    path: '/api/drives',
-    label: 'Drives',
-    signal,
-    reqIdRef: drivesReqIdRef,
-    loadedRef: drivesLoadedRef,
-    setLoading: setDrivesLoading,
-    setLoaded: setDrivesLoaded,
-    setError: setDrivesError,
-    setStale: setDrivesStale,
-    onSuccess: (drivesData) => setDrives(Array.isArray(drivesData) ? drivesData : []),
-  });
+  const fetchDrives = (signal?: AbortSignal) => {
+    const queryParams: Record<string, string | number | undefined> = {
+      page,
+      pageSize,
+    };
+    if (searchQuery.trim()) queryParams.search = searchQuery.trim();
+    if (startDate) queryParams.startTime = new Date(`${startDate}T00:00:00`).getTime();
+    if (endDate) queryParams.endTime = new Date(`${endDate}T23:59:59.999`).getTime();
+
+    return runScopedFetch({
+      path: '/api/drives',
+      params: queryParams,
+      label: 'Drives',
+      signal,
+      reqIdRef: drivesReqIdRef,
+      loadedRef: drivesLoadedRef,
+      setLoading: setDrivesLoading,
+      setLoaded: setDrivesLoaded,
+      setError: setDrivesError,
+      setStale: setDrivesStale,
+      onSuccess: (drivesData) => {
+        if (Array.isArray(drivesData)) {
+          setServerPaginated(false);
+          setServerTotals(null);
+          setServerTotalFiltered(drivesData.length);
+          setServerTrend([]);
+          setDrives(drivesData);
+        } else if (drivesData && Array.isArray(drivesData.drives)) {
+          setServerPaginated(true);
+          setDrives(drivesData.drives);
+          setServerTotals(drivesData.totals || null);
+          const totalFiltered = typeof drivesData.pagination?.totalFiltered === 'number'
+            ? drivesData.pagination.totalFiltered
+            : drivesData.drives.length;
+          setServerTotalFiltered(totalFiltered);
+          setServerTrend(Array.isArray(drivesData.trend) ? drivesData.trend : []);
+          if (typeof drivesData.pagination?.page === 'number' && drivesData.pagination.page !== page) {
+            setPage(drivesData.pagination.page);
+          }
+        } else {
+          setServerPaginated(false);
+          setServerTotals(null);
+          setServerTotalFiltered(0);
+          setServerTrend([]);
+          setDrives([]);
+        }
+      },
+    });
+  };
 
   const fetchLeaderboard = (signal?: AbortSignal) => runScopedFetch({
     path: '/api/trips/leaderboard',
@@ -391,23 +462,13 @@ export default function TripsDashboard() {
     onSuccess: (lbData) => setLeaderboard(lbData || { best_efficiency: [], longest_distance: [], highest_speed: [], longest_duration: [] }),
   });
 
-  // Preserve error propagation and backoff while loading panels independently
-  const fetchTripsData = async (signal?: AbortSignal) => {
-    const results = await Promise.allSettled([
-      fetchDrives(signal),
-      fetchLeaderboard(signal),
-    ]);
-    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-    if (rejected) {
-      throw rejected.reason;
-    }
-  };
+  // Poll bounded drives page independently from leaderboard so page/filter changes never re-fetch rankings
+  useVisibilityPolling(fetchDrives, 10000, [activeVehicleId, buildUrl, page, pageSize, searchQuery, startDate, endDate], !vehiclesLoading);
+  useVisibilityPolling(fetchLeaderboard, 10000, [activeVehicleId, buildUrl], !vehiclesLoading);
 
-  // Original 10s poll interval
-  useVisibilityPolling(fetchTripsData, 10000, [activeVehicleId, buildUrl]);
-
-  // Filter drives by search and accessible date range
+  // Client fallback filter when backend or test fixture returns a plain array
   const filteredDrives = useMemo(() => {
+    if (serverPaginated) return drives;
     let result = drives;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
@@ -428,52 +489,56 @@ export default function TripsDashboard() {
       result = result.filter(d => d.startTime <= endMs);
     }
     return result;
-  }, [drives, searchQuery, startDate, endDate]);
+  }, [serverPaginated, drives, searchQuery, startDate, endDate]);
+
+  const effectiveFilteredCount = serverPaginated ? serverTotalFiltered : filteredDrives.length;
 
   // Prevent filters from leaving pagination on an empty obsolete page
   useEffect(() => {
-    const maxPage = Math.max(1, Math.ceil(filteredDrives.length / pageSize));
+    if (!drivesLoaded) return;
+    const maxPage = Math.max(1, Math.ceil(effectiveFilteredCount / pageSize));
     if (page > maxPage) {
       setPage(maxPage);
     }
-  }, [filteredDrives.length, page, pageSize]);
+  }, [drivesLoaded, effectiveFilteredCount, page, pageSize]);
 
   // Paginated drives
   const paginatedDrives = useMemo(() => {
+    if (serverPaginated) return drives;
     const start = (page - 1) * pageSize;
     return filteredDrives.slice(start, start + pageSize);
-  }, [filteredDrives, page, pageSize]);
+  }, [serverPaginated, drives, filteredDrives, page, pageSize]);
 
   // Server-qualified leaderboard and valid zero distance preservation
-  const totalTrips = drives.length;
-  const distances = drives.map(d => d.summary.distanceKm).filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
-  const totalDistance = distances.length > 0 ? distances.reduce((acc, value) => acc + value, 0) : null;
+  const clientDistances = drives.map(d => d.summary.distanceKm).filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+  const totalTrips = serverPaginated && serverTotals ? serverTotals.totalTrips : drives.length;
+  const totalDistance = serverPaginated && serverTotals
+    ? serverTotals.totalDistanceKm
+    : (clientDistances.length > 0 ? clientDistances.reduce((acc, value) => acc + value, 0) : null);
   const efficiencies = leaderboard.best_efficiency.map(d => d.summary.estimatedFuelEconomyKmL).filter((e): e is number => typeof e === 'number' && e > 0);
   const bestEfficiency = efficiencies.length > 0 ? Math.max(...efficiencies) : 0;
-  const longestTrip = distances.length > 0 ? Math.max(...distances) : null;
+  const longestTrip = serverPaginated && serverTotals
+    ? serverTotals.longestTripKm
+    : (clientDistances.length > 0 ? Math.max(...clientDistances) : null);
 
   // Trend chart data (chronological) - NO legacy fallback when modern estimate is explicitly null
   const chartData = useMemo(() => {
+    if (serverPaginated) {
+      return serverTrend.map(entry => ({
+        date: new Date(entry.startTime).toLocaleDateString([], { month: 'short', day: 'numeric' }),
+        distance: typeof entry.distanceKm === 'number' && Number.isFinite(entry.distanceKm) ? entry.distanceKm : null,
+        efficiency: resolveTrendEconomy(entry.estimatedFuelEconomyKmL, entry.fuelEfficiencyKmL),
+      }));
+    }
     return [...drives]
       .sort((a, b) => a.startTime - b.startTime)
       .slice(-15)
-      .map(d => {
-        let efficiency: number | null = null;
-        if (d.summary.estimatedFuelEconomyKmL !== undefined) {
-          efficiency = typeof d.summary.estimatedFuelEconomyKmL === 'number' && Number.isFinite(d.summary.estimatedFuelEconomyKmL)
-            ? d.summary.estimatedFuelEconomyKmL
-            : null;
-        } else if (typeof d.summary?.fuelEfficiencyKmL === 'number' && Number.isFinite(d.summary.fuelEfficiencyKmL)) {
-          efficiency = d.summary.fuelEfficiencyKmL;
-        }
-
-        return {
-          date: new Date(d.startTime).toLocaleDateString([], { month: 'short', day: 'numeric' }),
-          distance: typeof d.summary?.distanceKm === 'number' && Number.isFinite(d.summary.distanceKm) ? d.summary.distanceKm : null,
-          efficiency
-        };
-      });
-  }, [drives]);
+      .map(d => ({
+        date: new Date(d.startTime).toLocaleDateString([], { month: 'short', day: 'numeric' }),
+        distance: typeof d.summary?.distanceKm === 'number' && Number.isFinite(d.summary.distanceKm) ? d.summary.distanceKm : null,
+        efficiency: resolveTrendEconomy(d.summary.estimatedFuelEconomyKmL, d.summary?.fuelEfficiencyKmL),
+      }));
+  }, [serverPaginated, serverTrend, drives]);
 
   const getLeaderboardList = (): DriveSession[] => {
     switch (activeLeaderboardTab) {
@@ -539,7 +604,7 @@ export default function TripsDashboard() {
             </h2>
             <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
               {drivesLoaded
-                ? `(${filteredDrives.length} ${filteredDrives.length === 1 ? 'trip' : 'trips'})`
+                ? `(${effectiveFilteredCount} ${effectiveFilteredCount === 1 ? 'trip' : 'trips'})`
                 : drivesLoading
                 ? '(loading…)'
                 : '(unavailable)'}
@@ -660,13 +725,13 @@ export default function TripsDashboard() {
           <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
             Loading trip sessions…
           </div>
-        ) : drives.length === 0 ? (
+        ) : totalTrips === 0 ? (
           <EmptyState
             icon={<Route size={32} />}
             title="No trip sessions recorded yet"
             description="When your vehicle completes drives with telemetry logging active, segmented journeys will appear here."
           />
-        ) : filteredDrives.length === 0 ? (
+        ) : effectiveFilteredCount === 0 ? (
           <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
             No trips matching {searchQuery ? `"${searchQuery}"` : 'the selected date range'}.
           </div>
@@ -752,7 +817,7 @@ export default function TripsDashboard() {
             <div style={{ marginTop: '0.85rem' }}>
               <Pagination
                 currentPage={page}
-                totalItems={filteredDrives.length}
+                totalItems={effectiveFilteredCount}
                 pageSize={pageSize}
                 onPageChange={setPage}
                 onPageSizeChange={setPageSize}

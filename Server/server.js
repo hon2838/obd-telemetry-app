@@ -2415,12 +2415,183 @@ fastify.post('/api/telemetry/batch', {
     sqliteStorage
   });
 
-// Endpoint to detect and segment drives
+function toOverviewDrive(drive) {
+  const s = drive.summary || {}
+  return {
+    id: drive.id,
+    vehicleId: drive.vehicleId,
+    startTime: drive.startTime,
+    endTime: drive.endTime,
+    label: drive.label,
+    summary: {
+      durationMin: s.durationMin,
+      distanceKm: s.distanceKm,
+      avgSpeed: s.avgSpeed,
+      fuelEfficiencyKmL: s.fuelEfficiencyKmL,
+      ...(s.estimatedFuelUsedLitres !== undefined ? { estimatedFuelUsedLitres: s.estimatedFuelUsedLitres } : {}),
+      ...(s.estimatedFuelEconomyKmL !== undefined ? { estimatedFuelEconomyKmL: s.estimatedFuelEconomyKmL } : {}),
+      ...(s.quality ? {
+        quality: {
+          coverageRatio: s.quality.coverageRatio,
+          fuelCoverageRatio: s.quality.fuelCoverageRatio,
+          economyCoverageRatio: s.quality.economyCoverageRatio,
+        }
+      } : {}),
+    }
+  }
+}
+
+async function handleDrivesOverview(request, reply) {
+  const vehicle = resolveVehicleQuery(request.query)
+  if (vehicle === undefined) return reply.status(400).send({ error: 'Unknown vehicleId' })
+
+  let todayStart
+  if (request.query?.todayStart !== undefined && request.query.todayStart !== '') {
+    const parsedToday = parseStrictQueryInteger(String(request.query.todayStart), 'todayStart')
+    if (parsedToday.error) return reply.status(400).send({ error: parsedToday.error })
+    todayStart = parsedToday.value
+  } else {
+    const nowDate = new Date()
+    todayStart = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())
+  }
+
+  let recentLimit = 5
+  if (request.query?.recentLimit !== undefined && request.query.recentLimit !== '') {
+    const parsedLimit = parseStrictQueryInteger(String(request.query.recentLimit), 'recentLimit', { min: 1, max: 20 })
+    if (parsedLimit.error) return reply.status(400).send({ error: parsedLimit.error })
+    recentLimit = parsedLimit.value
+  }
+
+  const newestFirst = [...cachedDrives(vehicle, request.auth)].reverse()
+  const todayDrives = newestFirst.filter(d => d.startTime >= todayStart)
+  const finiteDistances = todayDrives
+    .map(d => d.summary?.distanceKm)
+    .filter(v => typeof v === 'number' && Number.isFinite(v))
+  const todayDistanceKm = todayDrives.length === 0
+    ? 0
+    : (finiteDistances.length > 0 ? finiteDistances.reduce((acc, val) => acc + val, 0) : null)
+  const hasTodayDistance = todayDrives.length === 0 || finiteDistances.length > 0
+
+  return reply.send({
+    todayCount: todayDrives.length,
+    todayDistanceKm,
+    hasTodayDistance,
+    totalTrips: newestFirst.length,
+    lastTrip: newestFirst.length > 0 ? toOverviewDrive(newestFirst[0]) : null,
+    recentDrives: newestFirst.slice(0, recentLimit).map(toOverviewDrive),
+  })
+}
+
+// Compact bounded Overview endpoint returning today's totals, last trip, and recent trips.
+fastify.get('/api/drives/overview', handleDrivesOverview)
+
+// Endpoint to detect and segment drives (returns full JSON array by default for Android compatibility,
+// compact overview envelope when ?compact=overview, or bounded page when ?page/?pageSize/?paginated=1).
 fastify.get('/api/drives', async (request, reply) => {
-  const vehicle = resolveVehicleQuery(request.query);
-  if (vehicle === undefined) return reply.status(400).send({ error: 'Unknown vehicleId' });
-  const formattedDrives = cachedDrives(vehicle, request.auth);
-  return reply.send([...formattedDrives].reverse()); // Newest drives first
+  const vehicle = resolveVehicleQuery(request.query)
+  if (vehicle === undefined) return reply.status(400).send({ error: 'Unknown vehicleId' })
+  if (request.query?.compact === 'overview') {
+    return handleDrivesOverview(request, reply)
+  }
+  const formattedDrives = cachedDrives(vehicle, request.auth)
+  const newestFirst = [...formattedDrives].reverse()
+
+  const wantsPaginated = request.query?.page !== undefined ||
+    request.query?.pageSize !== undefined ||
+    request.query?.paginated === '1' ||
+    request.query?.paginated === 'true'
+  if (!wantsPaginated) {
+    return reply.send(newestFirst)
+  }
+
+  const parsedPage = request.query?.page !== undefined && request.query.page !== ''
+    ? parseStrictQueryInteger(String(request.query.page), 'page', { min: 1, max: 100000 })
+    : { value: 1 }
+  if (parsedPage.error) return reply.status(400).send({ error: parsedPage.error })
+
+  const parsedPageSize = request.query?.pageSize !== undefined && request.query.pageSize !== ''
+    ? parseStrictQueryInteger(String(request.query.pageSize), 'pageSize', { min: 1, max: 100 })
+    : { value: 10 }
+  if (parsedPageSize.error) return reply.status(400).send({ error: parsedPageSize.error })
+
+  let startTime = null
+  if (request.query?.startTime !== undefined && request.query.startTime !== '') {
+    const parsedStart = parseStrictQueryInteger(String(request.query.startTime), 'startTime')
+    if (parsedStart.error) return reply.status(400).send({ error: parsedStart.error })
+    startTime = parsedStart.value
+  }
+
+  let endTime = null
+  if (request.query?.endTime !== undefined && request.query.endTime !== '') {
+    const parsedEnd = parseStrictQueryInteger(String(request.query.endTime), 'endTime')
+    if (parsedEnd.error) return reply.status(400).send({ error: parsedEnd.error })
+    endTime = parsedEnd.value
+  }
+
+  if (startTime !== null && endTime !== null && startTime > endTime) {
+    return reply.status(400).send({ error: 'startTime must not be after endTime' })
+  }
+
+  const search = typeof request.query?.search === 'string'
+    ? request.query.search.trim().slice(0, 128).toLowerCase()
+    : ''
+
+  const distances = newestFirst
+    .map(d => d.summary?.distanceKm)
+    .filter(v => typeof v === 'number' && Number.isFinite(v))
+  const totals = {
+    totalTrips: newestFirst.length,
+    totalDistanceKm: distances.length > 0 ? distances.reduce((acc, val) => acc + val, 0) : null,
+    longestTripKm: distances.length > 0 ? Math.max(...distances) : null,
+  }
+  const trend = formattedDrives.slice(-15).map(d => ({
+    startTime: d.startTime,
+    distanceKm: typeof d.summary?.distanceKm === 'number' && Number.isFinite(d.summary.distanceKm)
+      ? d.summary.distanceKm
+      : null,
+    ...(d.summary?.estimatedFuelEconomyKmL !== undefined
+      ? { estimatedFuelEconomyKmL: d.summary.estimatedFuelEconomyKmL }
+      : {}),
+    fuelEfficiencyKmL: d.summary?.fuelEfficiencyKmL ?? null,
+  }))
+
+  let filtered = newestFirst
+  if (search) {
+    filtered = filtered.filter(d => {
+      const idMatch = String(d.id).toLowerCase().includes(search)
+      const labelMatch = (d.label || '').toLowerCase().includes(search)
+      const localeDate = new Date(d.startTime).toLocaleDateString().toLowerCase()
+      const isoDate = new Date(d.startTime).toISOString().slice(0, 10)
+      const distStr = d.summary?.distanceKm !== null && d.summary?.distanceKm !== undefined
+        ? String(d.summary.distanceKm).toLowerCase()
+        : ''
+      return idMatch || labelMatch || localeDate.includes(search) || isoDate.includes(search) || distStr.includes(search)
+    })
+  }
+  if (startTime !== null) {
+    filtered = filtered.filter(d => d.startTime >= startTime)
+  }
+  if (endTime !== null) {
+    filtered = filtered.filter(d => d.startTime <= endTime)
+  }
+
+  const totalFiltered = filtered.length
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / parsedPageSize.value))
+  const safePage = Math.min(parsedPage.value, totalPages)
+  const offset = (safePage - 1) * parsedPageSize.value
+  const drives = filtered.slice(offset, offset + parsedPageSize.value)
+
+  return reply.send({
+    drives,
+    pagination: {
+      page: safePage,
+      pageSize: parsedPageSize.value,
+      totalFiltered,
+      totalPages,
+    },
+    totals,
+    trend,
+  })
 })
 
 // Endpoint to fetch leaderboard of trips

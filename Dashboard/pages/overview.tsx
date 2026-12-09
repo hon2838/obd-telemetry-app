@@ -34,6 +34,15 @@ interface DriveSummary {
   };
 }
 
+interface OverviewDrivesSummary {
+  todayCount: number;
+  todayDistanceKm: number | null;
+  hasTodayDistance: boolean;
+  totalTrips?: number;
+  lastTrip: DriveSummary | null;
+  recentDrives: DriveSummary[];
+}
+
 interface LatestTelemetry {
   timestamp: number;
   receivedAt?: number | null;
@@ -91,8 +100,9 @@ export function getTripEconomyDisplay(summary?: DriveSummary['summary'] | null):
 }
 
 export default function OverviewPage() {
-  const { vehicles, activeVehicleId, activeVehicle, buildUrl, selectVehicle } = useVehicle();
+  const { vehicles, activeVehicleId, activeVehicle, isLoading: vehiclesLoading, buildUrl, selectVehicle } = useVehicle();
   const [drives, setDrives] = useState<DriveSummary[]>([]);
+  const [overviewSummary, setOverviewSummary] = useState<OverviewDrivesSummary | null>(null);
   const [drivesLoading, setDrivesLoading] = useState(true);
   const [drivesLoaded, setDrivesLoaded] = useState(false);
   const [drivesError, setDrivesError] = useState('');
@@ -134,6 +144,7 @@ export default function OverviewPage() {
     latestReqIdRef.current++;
     maintReqIdRef.current++;
     setDrives([]);
+    setOverviewSummary(null);
     setDrivesLoading(true);
     setDrivesLoaded(false);
     setDrivesError('');
@@ -165,6 +176,7 @@ export default function OverviewPage() {
     setStale: React.Dispatch<React.SetStateAction<boolean>>;
     onSuccess: (data: any) => void;
     onError?: () => void;
+    requestFn?: (signal?: AbortSignal) => Promise<Response>;
   }) => {
     const reqVehicle = activeVehicleId;
     const reqGen = vehicleGenerationRef.current;
@@ -180,7 +192,9 @@ export default function OverviewPage() {
     }
 
     try {
-      const res = await apiFetch(buildUrl(options.path), { signal: options.signal });
+      const res = options.requestFn
+        ? await options.requestFn(options.signal)
+        : await apiFetch(buildUrl(options.path), { signal: options.signal });
       if (!res.ok) {
         throw new Error(`${options.label} HTTP ${res.status}`);
       }
@@ -217,7 +231,35 @@ export default function OverviewPage() {
     setLoaded: setDrivesLoaded,
     setError: setDrivesError,
     setStale: setDrivesStale,
-    onSuccess: (data) => setDrives(Array.isArray(data) ? data : []),
+    requestFn: async (abortSignal) => {
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      return apiFetch(buildUrl('/api/drives', {
+        compact: 'overview',
+        todayStart: startOfToday.getTime(),
+        recentLimit: 5,
+      }), { signal: abortSignal });
+    },
+    onSuccess: (data) => {
+      if (Array.isArray(data)) {
+        setOverviewSummary(null);
+        setDrives(data);
+      } else if (data && typeof data === 'object') {
+        const recent = Array.isArray(data.recentDrives) ? data.recentDrives : [];
+        setOverviewSummary({
+          todayCount: typeof data.todayCount === 'number' && Number.isFinite(data.todayCount) ? data.todayCount : 0,
+          todayDistanceKm: typeof data.todayDistanceKm === 'number' && Number.isFinite(data.todayDistanceKm) ? data.todayDistanceKm : null,
+          hasTodayDistance: Boolean(data.hasTodayDistance),
+          totalTrips: typeof data.totalTrips === 'number' ? data.totalTrips : undefined,
+          lastTrip: data.lastTrip ?? null,
+          recentDrives: recent,
+        });
+        setDrives(recent);
+      } else {
+        setOverviewSummary(null);
+        setDrives([]);
+      }
+    },
   });
 
   const fetchLatest = (signal?: AbortSignal) => runScopedFetch({
@@ -266,7 +308,7 @@ export default function OverviewPage() {
     }
   };
 
-  useVisibilityPolling(fetchOverviewData, 15000, [activeVehicleId, buildUrl]);
+  useVisibilityPolling(fetchOverviewData, 15000, [activeVehicleId, buildUrl], !vehiclesLoading);
 
   // Derive today's statistics
   const todayStats = useMemo(() => {
@@ -280,6 +322,23 @@ export default function OverviewPage() {
           isLegacy: false,
           numericValue: null
         }
+      };
+    }
+
+    if (overviewSummary !== null) {
+      const todayCount = overviewSummary.todayCount;
+      let todayDistanceDisplay: string;
+      if (todayCount === 0) {
+        todayDistanceDisplay = '0.0';
+      } else if (typeof overviewSummary.todayDistanceKm === 'number' && Number.isFinite(overviewSummary.todayDistanceKm)) {
+        todayDistanceDisplay = overviewSummary.todayDistanceKm.toFixed(1);
+      } else {
+        todayDistanceDisplay = 'N/A';
+      }
+      return {
+        todayCount,
+        todayDistanceDisplay,
+        lastTripEco: getTripEconomyDisplay(overviewSummary.lastTrip?.summary)
       };
     }
 
@@ -316,9 +375,12 @@ export default function OverviewPage() {
       todayDistanceDisplay,
       lastTripEco
     };
-  }, [drives, drivesLoaded, drivesLoading, drivesError]);
+  }, [drives, overviewSummary, drivesLoaded, drivesLoading, drivesError]);
 
-  const recentDrives = useMemo(() => drives.slice(0, 5), [drives]);
+  const recentDrives = useMemo(
+    () => (overviewSummary !== null ? overviewSummary.recentDrives : drives).slice(0, 5),
+    [overviewSummary, drives]
+  );
   const upcomingMaintenanceLabels = getUpcomingMaintenanceLabels(maintenance);
   const currentVehicleName = activeVehicle?.name || (vehicles.length > 0 ? vehicles[0].name : 'Vehicle');
 

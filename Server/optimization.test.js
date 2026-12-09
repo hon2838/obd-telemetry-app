@@ -394,3 +394,58 @@ test('series includeGaps=1 reports pre-downsampling gaps accurately in JSON mode
   expect(gapBody.gaps).toHaveLength(1);
   expect(gapBody.gaps[0].end - gapBody.gaps[0].start).toBe(60000);
 });
+
+test('drives overview and opt-in paginated /api/drives endpoints behave consistently in JSON mode', async () => {
+  const baselineDrives = (await fastify.inject({ method: 'GET', url: '/api/drives', headers: auth })).json();
+  expect(Array.isArray(baselineDrives)).toBe(true);
+
+  const startBase = 1720000000000;
+  for (let d = 0; d < 4; d++) {
+    const t = startBase + d * 600_000;
+    const res = await fastify.inject({
+      method: 'POST',
+      url: '/api/telemetry/batch',
+      headers: auth,
+      payload: [
+        { timestamp: t, eventId: `w3-json-${d}-1`, speed: 45, rpm: 1700 },
+        { timestamp: t + 60_000, eventId: `w3-json-${d}-2`, speed: 55, rpm: 1900 },
+      ],
+    });
+    expect(res.statusCode).toBe(201);
+  }
+
+  const unpaginated = await fastify.inject({ method: 'GET', url: '/api/drives', headers: auth });
+  expect(unpaginated.statusCode).toBe(200);
+  const allDrives = unpaginated.json();
+  expect(Array.isArray(allDrives)).toBe(true);
+  expect(allDrives.length).toBeGreaterThanOrEqual(4);
+
+  const paged = await fastify.inject({
+    method: 'GET',
+    url: `/api/drives?page=1&pageSize=2&startTime=${startBase}&endTime=${startBase + 3 * 600_000 + 60_000}`,
+    headers: auth,
+  });
+  expect(paged.statusCode).toBe(200);
+  const pagedBody = paged.json();
+  expect(pagedBody.drives).toHaveLength(2);
+  expect(pagedBody.pagination).toEqual({
+    page: 1,
+    pageSize: 2,
+    totalFiltered: 4,
+    totalPages: 2,
+  });
+  expect(pagedBody.totals.totalTrips).toBe(allDrives.length);
+
+  const overview = await fastify.inject({
+    method: 'GET',
+    url: `/api/drives/overview?todayStart=${startBase + 2 * 600_000}&recentLimit=3`,
+    headers: auth,
+  });
+  expect(overview.statusCode).toBe(200);
+  const ovBody = overview.json();
+  const expectedTodayCount = allDrives.filter(d => d.startTime >= startBase + 2 * 600_000).length;
+  expect(ovBody.todayCount).toBe(expectedTodayCount);
+  expect(ovBody.totalTrips).toBe(allDrives.length);
+  expect(ovBody.recentDrives).toHaveLength(3);
+  expect(ovBody.lastTrip).not.toBeNull();
+});

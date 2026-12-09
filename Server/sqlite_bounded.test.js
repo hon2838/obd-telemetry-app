@@ -663,4 +663,121 @@ describe('Bounded SQLite Telemetry Engine', () => {
     expect(result.gpxStatus).toBe(200);
     expect(result.gpxHasTrk).toBe(true);
   });
+
+  test('Wave 3: idx_telemetry_vehicle_ingest_seq upgrades cleanly and preserves exact counts', () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const sqlitePath = path.join(tempDir, 'telemetry.sqlite');
+    let storage = initSqliteStorage(sqlitePath);
+    const baseTime = 1700000000000;
+    storage.appendBatch([
+      { timestamp: baseTime, vehicleId: 'default', eventId: 'w3-d1', speed: 30, rpm: 1400, ingestSeq: 1 },
+      { timestamp: baseTime + 2000, vehicleId: 'default', eventId: 'w3-d2', speed: 35, rpm: 1500, ingestSeq: 2 },
+      { timestamp: baseTime + 4000, vehicleId: 'second-car', eventId: 'w3-s1', speed: 50, rpm: 2000, ingestSeq: 3 },
+    ]);
+    storage.close();
+
+    // Simulate an older database before idx_telemetry_vehicle_ingest_seq existed
+    const raw = new DatabaseSync(sqlitePath);
+    raw.exec('DROP INDEX IF EXISTS idx_telemetry_vehicle_ingest_seq;');
+    raw.close();
+
+    storage = initSqliteStorage(sqlitePath);
+    const counts = storage.getVehicleCounts();
+    expect(counts.get('default')).toBe(2);
+    expect(counts.get('second-car')).toBe(1);
+    storage.close();
+
+    const verifyDb = new DatabaseSync(sqlitePath);
+    const idxRow = verifyDb.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_telemetry_vehicle_ingest_seq'"
+    ).get();
+    const plan = verifyDb.prepare(
+      'EXPLAIN QUERY PLAN SELECT * FROM telemetry WHERE ingest_seq > ? AND (vehicle_id = ?) ORDER BY ingest_seq ASC'
+    ).all(0, 'second-car');
+    verifyDb.close();
+
+    expect(Boolean(idxRow)).toBe(true);
+    expect(plan.map(r => r.detail).join(' ')).toContain('idx_telemetry_vehicle_ingest_seq');
+
+    const result = runServerProbe(tempDir, `
+      await fastify.inject({
+        method: 'POST', url: '/api/vehicles', headers: auth,
+        payload: { vehicleId: 'second-car', name: 'Second Car', tankLitres: 42 }
+      });
+      const vehiclesRes = await fastify.inject({ method: 'GET', url: '/api/vehicles', headers: auth });
+      process.stdout.write(JSON.stringify({
+        status: vehiclesRes.statusCode,
+        vehicles: vehiclesRes.json()
+      }));
+    `);
+    expect(result.status).toBe(200);
+    const byId = Object.fromEntries(result.vehicles.map(v => [v.id, v.recordCount.telemetry]));
+    expect(byId.default).toBe(2);
+    expect(byId['second-car']).toBe(1);
+  });
+
+  test('Wave 3: /api/drives/overview and opt-in paginated /api/drives keep unpaginated array intact', () => {
+    const sqlitePath = path.join(tempDir, 'telemetry.sqlite');
+    const storage = initSqliteStorage(sqlitePath);
+    const baseTime = 1700000000000;
+    const records = [];
+    let seq = 1;
+    // 5 drives separated by 10-minute gaps
+    for (let d = 0; d < 5; d++) {
+      const start = baseTime + d * 600_000;
+      records.push(
+        { timestamp: start, vehicleId: 'default', eventId: `d${d}-a`, speed: 40, rpm: 1600, ingestSeq: seq++ },
+        { timestamp: start + 60_000, vehicleId: 'default', eventId: `d${d}-b`, speed: 60, rpm: 2200, ingestSeq: seq++ }
+      );
+    }
+    storage.appendBatch(records);
+    storage.close();
+
+    const result = runServerProbe(tempDir, `
+      const plain = await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=default', headers: auth });
+      const page2 = await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=default&page=2&pageSize=2', headers: auth });
+      const overview = await fastify.inject({
+        method: 'GET',
+        url: '/api/drives/overview?vehicle=default&todayStart=' + ${baseTime + 3 * 600_000} + '&recentLimit=2',
+        headers: auth
+      });
+      const compactQuery = await fastify.inject({
+        method: 'GET',
+        url: '/api/drives?vehicle=default&compact=overview&todayStart=' + ${baseTime + 3 * 600_000} + '&recentLimit=2',
+        headers: auth
+      });
+      process.stdout.write(JSON.stringify({
+        plainIsArray: Array.isArray(plain.json()),
+        plainLen: plain.json().length,
+        page2Status: page2.statusCode,
+        page2Body: page2.json(),
+        overviewStatus: overview.statusCode,
+        overviewBody: overview.json(),
+        compactQueryStatus: compactQuery.statusCode,
+        compactQueryBody: compactQuery.json()
+      }));
+    `);
+
+    expect(result.plainIsArray).toBe(true);
+    expect(result.plainLen).toBe(5);
+
+    expect(result.page2Status).toBe(200);
+    expect(result.page2Body.drives).toHaveLength(2);
+    expect(result.page2Body.pagination).toEqual({
+      page: 2,
+      pageSize: 2,
+      totalFiltered: 5,
+      totalPages: 3,
+    });
+    expect(result.page2Body.totals.totalTrips).toBe(5);
+    expect(result.page2Body.trend).toHaveLength(5);
+
+    expect(result.overviewStatus).toBe(200);
+    expect(result.overviewBody.todayCount).toBe(2);
+    expect(result.overviewBody.totalTrips).toBe(5);
+    expect(result.overviewBody.recentDrives).toHaveLength(2);
+    expect(result.overviewBody.lastTrip).not.toBeNull();
+    expect(result.compactQueryStatus).toBe(200);
+    expect(result.compactQueryBody).toEqual(result.overviewBody);
+  });
 });
