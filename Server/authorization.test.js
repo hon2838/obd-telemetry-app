@@ -7,6 +7,7 @@ const TEST_API_KEY = 'a'.repeat(64);
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'obd-test-authz-'));
 process.env.OBD_API_KEY = TEST_API_KEY;
 process.env.OBD_DATA_DIR = TEST_DATA_DIR;
+process.env.OBD_STORAGE_ENGINE = 'json';
 
 const {
   fastify,

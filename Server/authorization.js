@@ -212,7 +212,7 @@ function installAuthorization(fastify, stores, authenticate) {
       if (resource && !canAccessVehicle(auth, resource.vehicleId || 'default')) {
         return reply.code(403).send({ error: 'Vehicle access denied' });
       }
-    } else if (routeUrl === '/api/drives/:id/export/csv' || routeUrl === '/api/drives/:id/export/gpx') {
+    } else if (routeUrl === '/api/drives/:id' || routeUrl === '/api/drives/:id/export/csv' || routeUrl === '/api/drives/:id/export/gpx') {
       const resource = stores.getDrive(request.params.id);
       if (resource && !canAccessVehicle(auth, resource.vehicleId || 'default')) {
         return reply.code(403).send({ error: 'Vehicle access denied' });

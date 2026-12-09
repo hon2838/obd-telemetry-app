@@ -1,5 +1,181 @@
 // SQLite WAL storage engine for high-throughput append-only telemetry ingestion
+const fs = require('node:fs');
+const { StringDecoder } = require('node:string_decoder');
 const { DatabaseSync } = require('node:sqlite');
+const {
+  DRIVE_GAP_MS,
+  resolveVehicleTankInfo,
+  formatDriveLabel,
+  applyTankInfoToDrive,
+  buildDriveSummariesFromIterator
+} = require('./trip_summary_builder');
+
+const TRIP_SUMMARIES_SCHEMA_VERSION = '1';
+
+// Stream top-level elements of a JSON array file using fixed chunk buffers
+// so multi-hundred-megabyte legacy telemetry.json files import in O(1) heap.
+function forEachJsonArrayElement(filePath, visitor) {
+  const CHUNK_SIZE = 262144;
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+  const decoder = new StringDecoder('utf8');
+
+  let phase = 'BEFORE_OPEN';
+  let elementType = null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let elementChunks = [];
+  let elementIndex = 0;
+
+  const flushElement = (raw) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new SyntaxError(`Invalid JSON element at index ${elementIndex}: ${err.message}`);
+    }
+    visitor(parsed, elementIndex);
+    elementIndex += 1;
+    elementChunks = [];
+    elementType = null;
+    depth = 0;
+    inString = false;
+    escaped = false;
+  };
+
+  const processText = (text) => {
+    const len = text.length;
+    let sliceStart = 0;
+
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(i);
+      const isWs = code === 32 || code === 10 || code === 13 || code === 9;
+
+      if (phase === 'BEFORE_OPEN') {
+        if (isWs) continue;
+        if (code === 91) { // '['
+          phase = 'IN_ARRAY_EXPECT_VALUE_OR_END';
+          continue;
+        }
+        throw new Error(`Expected JSON root to be an array (unexpected token "${text[i]}")`);
+      }
+
+      if (phase === 'AFTER_CLOSE') {
+        if (isWs) continue;
+        throw new SyntaxError(`Unexpected trailing character "${text[i]}" after JSON array`);
+      }
+
+      if (phase === 'EXPECT_COMMA_OR_END') {
+        if (isWs) continue;
+        if (code === 44) { // ','
+          phase = 'IN_ARRAY_EXPECT_VALUE_OR_END';
+          continue;
+        }
+        if (code === 93) { // ']'
+          phase = 'AFTER_CLOSE';
+          continue;
+        }
+        throw new SyntaxError(`Expected ',' or ']' in JSON array, found "${text[i]}"`);
+      }
+
+      if (phase === 'IN_ARRAY_EXPECT_VALUE_OR_END') {
+        if (isWs) continue;
+        if (code === 93) { // ']'
+          if (elementIndex > 0) {
+            throw new SyntaxError('Trailing comma before closing ] in JSON array');
+          }
+          phase = 'AFTER_CLOSE';
+          continue;
+        }
+        if (code === 44) { // ','
+          throw new SyntaxError('Unexpected comma in JSON array');
+        }
+        phase = 'COLLECTING_ELEMENT';
+        sliceStart = i;
+        if (code === 123 || code === 91) { // '{' or '['
+          elementType = 'container';
+          depth = 1;
+          inString = false;
+          escaped = false;
+        } else if (code === 34) { // '"'
+          elementType = 'string';
+          inString = true;
+          escaped = false;
+        } else {
+          elementType = 'primitive';
+        }
+        continue;
+      }
+
+      // phase === 'COLLECTING_ELEMENT'
+      if (elementType === 'container') {
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (code === 92) { // '\\'
+            escaped = true;
+          } else if (code === 34) { // '"'
+            inString = false;
+          }
+        } else if (code === 34) {
+          inString = true;
+        } else if (code === 123 || code === 91) {
+          depth += 1;
+        } else if (code === 125 || code === 93) {
+          depth -= 1;
+          if (depth === 0) {
+            elementChunks.push(text.slice(sliceStart, i + 1));
+            flushElement(elementChunks.join(''));
+            phase = 'EXPECT_COMMA_OR_END';
+          }
+        }
+      } else if (elementType === 'string') {
+        if (escaped) {
+          escaped = false;
+        } else if (code === 92) {
+          escaped = true;
+        } else if (code === 34) {
+          elementChunks.push(text.slice(sliceStart, i + 1));
+          flushElement(elementChunks.join(''));
+          phase = 'EXPECT_COMMA_OR_END';
+        }
+      } else {
+        // primitive token ends before whitespace, ',', or ']'
+        if (isWs || code === 44 || code === 93) {
+          elementChunks.push(text.slice(sliceStart, i));
+          flushElement(elementChunks.join(''));
+          if (code === 44) {
+            phase = 'IN_ARRAY_EXPECT_VALUE_OR_END';
+          } else if (code === 93) {
+            phase = 'AFTER_CLOSE';
+          } else {
+            phase = 'EXPECT_COMMA_OR_END';
+          }
+        }
+      }
+    }
+
+    if (phase === 'COLLECTING_ELEMENT' && sliceStart < len) {
+      elementChunks.push(text.slice(sliceStart));
+    }
+  };
+
+  try {
+    let bytesRead;
+    while ((bytesRead = fs.readSync(fd, buf, 0, CHUNK_SIZE, null)) > 0) {
+      const chunkText = decoder.write(buf.subarray(0, bytesRead));
+      if (chunkText.length > 0) processText(chunkText);
+    }
+    const tail = decoder.end();
+    if (tail.length > 0) processText(tail);
+    if (phase !== 'AFTER_CLOSE') {
+      throw new SyntaxError('Unexpected end of JSON telemetry file');
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 const SUPPORTED_RECORD_FIELDS = new Set([
   'timestamp', 'vehicleId', 'eventId', 'receivedAt', 'ingestSeq',
@@ -72,6 +248,51 @@ function initSqliteStorage(sqlitePath) {
     CREATE TABLE IF NOT EXISTS storage_metadata (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS trip_summaries (
+      id TEXT PRIMARY KEY,
+      vehicle_id TEXT NOT NULL,
+      start_time INTEGER NOT NULL,
+      end_time INTEGER NOT NULL,
+      record_count INTEGER NOT NULL,
+      distance_km REAL,
+      avg_speed REAL,
+      max_speed REAL NOT NULL,
+      max_rpm REAL NOT NULL,
+      duration_min INTEGER NOT NULL,
+      driver_score INTEGER NOT NULL,
+      estimated_fuel_economy_kml REAL,
+      efficiency_leaderboard_eligible INTEGER NOT NULL DEFAULT 0,
+      legacy_distance_km REAL NOT NULL DEFAULT 0,
+      start_level REAL,
+      end_level REAL,
+      tank_litres REAL NOT NULL DEFAULT 36,
+      tank_capacity_source TEXT NOT NULL DEFAULT 'legacy-default-36-litres',
+      label TEXT NOT NULL,
+      summary_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_trip_summaries_vehicle_start
+      ON trip_summaries(vehicle_id, start_time);
+
+    CREATE INDEX IF NOT EXISTS idx_trip_summaries_start
+      ON trip_summaries(start_time);
+
+    CREATE TABLE IF NOT EXISTS trip_summary_counters (
+      vehicle_id TEXT PRIMARY KEY,
+      next_seq INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS trip_summary_aliases (
+      old_id TEXT PRIMARY KEY,
+      current_id TEXT NOT NULL,
+      vehicle_id TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS trip_summary_dirty (
+      vehicle_id TEXT PRIMARY KEY,
+      full_rebuild INTEGER NOT NULL DEFAULT 1
     );
   `);
 
@@ -293,12 +514,456 @@ function initSqliteStorage(sqlitePath) {
     };
   }
 
+  const syncStats = {
+    fullRebuilds: 0,
+    incrementalWindows: 0,
+    telemetryRowsScanned: 0
+  };
+
+  function validateRecordShape(record, index) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      throw new Error(`Record at index ${index} must be an object`);
+    }
+    const unsupported = Object.keys(record).filter(key => !SUPPORTED_RECORD_FIELDS.has(key));
+    if (unsupported.length) {
+      throw new Error(`Record at index ${index} has unsupported field(s): ${unsupported.join(', ')}`);
+    }
+    const timestamp = Number(record.timestamp);
+    if (!Number.isFinite(timestamp)) {
+      throw new Error(`Record at index ${index} has an invalid timestamp`);
+    }
+    return timestamp;
+  }
+
+  const upsertCounterStmt = db.prepare(`
+    INSERT INTO trip_summary_counters (vehicle_id, next_seq) VALUES (?, ?)
+    ON CONFLICT(vehicle_id) DO UPDATE SET next_seq = MAX(trip_summary_counters.next_seq, excluded.next_seq)
+  `);
+  const insertTripSummaryStmt = db.prepare(`
+    INSERT INTO trip_summaries (
+      id, vehicle_id, start_time, end_time, record_count,
+      distance_km, avg_speed, max_speed, max_rpm, duration_min,
+      driver_score, estimated_fuel_economy_kml, efficiency_leaderboard_eligible,
+      legacy_distance_km, start_level, end_level, tank_litres, tank_capacity_source,
+      label, summary_json
+    ) VALUES (
+      ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?
+    )
+  `);
+  const deleteTripSummaryByIdStmt = db.prepare('DELETE FROM trip_summaries WHERE id = ?');
+  const updateAliasTargetStmt = db.prepare('UPDATE trip_summary_aliases SET current_id = ? WHERE current_id = ?');
+  const insertAliasStmt = db.prepare(`
+    INSERT OR REPLACE INTO trip_summary_aliases (old_id, current_id, vehicle_id)
+    VALUES (?, ?, ?)
+  `);
+
+  function persistTripSummaryRow(drive, meta) {
+    const s = drive.summary || {};
+    insertTripSummaryStmt.run(
+      String(drive.id),
+      drive.vehicleId || 'default',
+      drive.startTime,
+      drive.endTime,
+      s.pointCount ?? 0,
+      s.distanceKm ?? null,
+      s.avgSpeed ?? null,
+      s.maxSpeed ?? 0,
+      s.maxRpm ?? 0,
+      s.durationMin ?? 0,
+      s.driverScore ?? 100,
+      s.estimatedFuelEconomyKmL ?? null,
+      s.quality?.efficiencyLeaderboardEligible ? 1 : 0,
+      meta?.legacyDistanceKm ?? 0,
+      meta?.startLevel ?? null,
+      meta?.endLevel ?? null,
+      meta?.tankLitres ?? 36,
+      meta?.tankCapacitySource || 'legacy-default-36-litres',
+      drive.label,
+      JSON.stringify(s)
+    );
+  }
+
+  function rowToDriveSummary(row) {
+    return {
+      id: row.id,
+      vehicleId: row.vehicle_id,
+      startTime: row.start_time,
+      endTime: row.end_time,
+      label: row.label,
+      summary: JSON.parse(row.summary_json)
+    };
+  }
+
+  function createWindowTelemetryIterator(vehicleId, startTime, endTime) {
+    const sql = `
+      SELECT timestamp, vehicle_id, event_id, ingest_seq, rpm, speed, gps_speed, gps_speed_valid,
+             latitude, longitude, fuel_level, fuel_system_status, estimated_fuel_rate_lph
+      FROM telemetry
+      WHERE vehicle_id = ? AND timestamp >= ? AND timestamp <= ?
+      ORDER BY timestamp ASC, ingest_seq ASC
+    `;
+    const iterator = db.prepare(sql).iterate(vehicleId, startTime, endTime);
+    return (function* countedIterator() {
+      try {
+        for (const row of iterator) {
+          syncStats.telemetryRowsScanned += 1;
+          yield rowToSegmentationRecord(row);
+        }
+      } finally {
+        if (typeof iterator.return === 'function') iterator.return();
+      }
+    }());
+  }
+
+  function createFullSegmentationIterator(vehicleFilter = null) {
+    const sqlWhere = typeof vehicleFilter === 'string' ? 'vehicle_id = ?' : '1 = 1';
+    const params = typeof vehicleFilter === 'string' ? [vehicleFilter] : [];
+    const sql = `
+      SELECT timestamp, vehicle_id, event_id, ingest_seq, rpm, speed, gps_speed, gps_speed_valid,
+             latitude, longitude, fuel_level, fuel_system_status, estimated_fuel_rate_lph
+      FROM telemetry
+      WHERE ${sqlWhere}
+      ORDER BY vehicle_id ASC, timestamp ASC, ingest_seq ASC
+    `;
+    const iterator = db.prepare(sql).iterate(...params);
+    return (function* countedIterator() {
+      try {
+        for (const row of iterator) {
+          syncStats.telemetryRowsScanned += 1;
+          yield rowToSegmentationRecord(row);
+        }
+      } finally {
+        if (typeof iterator.return === 'function') iterator.return();
+      }
+    }());
+  }
+
+  function assignIdsAndReplaceWindow(vehicleId, overlappingOld, computedEntries) {
+    const usedOldIds = new Set();
+    const counterRow = db.prepare('SELECT next_seq FROM trip_summary_counters WHERE vehicle_id = ?').get(vehicleId);
+    let nextSeq = Number(counterRow?.next_seq) || 1;
+
+    for (const entry of computedEntries) {
+      const seg = entry.drive;
+      const matches = overlappingOld.filter(old =>
+        old.start_time <= seg.endTime &&
+        old.end_time >= seg.startTime &&
+        !usedOldIds.has(old.id)
+      );
+
+      let chosenId;
+      if (matches.length >= 1) {
+        chosenId = matches[0].id;
+        for (const matched of matches) {
+          usedOldIds.add(matched.id);
+          if (matched.id !== chosenId) {
+            updateAliasTargetStmt.run(chosenId, matched.id);
+            insertAliasStmt.run(matched.id, chosenId, vehicleId);
+          }
+        }
+      } else {
+        chosenId = `${vehicleId}-${nextSeq++}`;
+      }
+
+      seg.id = chosenId;
+      seg.label = formatDriveLabel(chosenId, seg.startTime, seg.summary?.durationMin ?? 0, seg.summary?.pointCount ?? 0);
+    }
+
+    for (const old of overlappingOld) {
+      deleteTripSummaryByIdStmt.run(old.id);
+    }
+    for (const entry of computedEntries) {
+      persistTripSummaryRow(entry.drive, entry.meta);
+    }
+    upsertCounterStmt.run(vehicleId, nextSeq);
+  }
+
+  function getMetadataValue(key) {
+    const row = db.prepare('SELECT value FROM storage_metadata WHERE key = ?').get(key);
+    return row ? row.value : null;
+  }
+
+  function setMetadataValue(key, value) {
+    db.prepare('INSERT OR REPLACE INTO storage_metadata (key, value) VALUES (?, ?)').run(key, String(value));
+  }
+
+  function syncTripSummaries(getVehicleTankInfo = () => resolveVehicleTankInfo(null)) {
+    const schemaVersion = getMetadataValue('trip_summaries_schema_version');
+    const waterlineSeq = Number(getMetadataValue('trip_summaries_waterline_seq')) || 0;
+    const maxIngestSeq = Number(db.prepare('SELECT MAX(ingest_seq) AS maxSeq FROM telemetry').get()?.maxSeq) || 0;
+    const dirtyVehicles = db.prepare('SELECT vehicle_id FROM trip_summary_dirty ORDER BY vehicle_id ASC').all().map(r => r.vehicle_id);
+
+    if (schemaVersion === TRIP_SUMMARIES_SCHEMA_VERSION && dirtyVehicles.length === 0 && maxIngestSeq <= waterlineSeq) {
+      return {
+        fullRebuild: false,
+        incrementalWindows: 0,
+        telemetryRowsScanned: 0
+      };
+    }
+
+    const beforeRowsScanned = syncStats.telemetryRowsScanned;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const currentSchemaVersion = getMetadataValue('trip_summaries_schema_version');
+      const currentWaterline = Number(getMetadataValue('trip_summaries_waterline_seq')) || 0;
+      const currentMaxSeq = Number(db.prepare('SELECT MAX(ingest_seq) AS maxSeq FROM telemetry').get()?.maxSeq) || 0;
+      const currentDirty = db.prepare('SELECT vehicle_id FROM trip_summary_dirty ORDER BY vehicle_id ASC').all().map(r => r.vehicle_id);
+
+      const summaryCount = Number(db.prepare('SELECT COUNT(*) AS count FROM trip_summaries').get()?.count) || 0;
+      const needsFullRebuild = currentSchemaVersion !== TRIP_SUMMARIES_SCHEMA_VERSION ||
+        (currentWaterline === 0 && summaryCount === 0);
+
+      if (needsFullRebuild) {
+        syncStats.fullRebuilds += 1;
+        db.exec(`
+          DELETE FROM trip_summaries;
+          DELETE FROM trip_summary_counters;
+          DELETE FROM trip_summary_aliases;
+          DELETE FROM trip_summary_dirty;
+        `);
+        const vehicleCounts = new Map();
+        buildDriveSummariesFromIterator(createFullSegmentationIterator(null), {
+          defaultVehicleId: 'default',
+          getVehicleTankInfo,
+          onDrive: (drive, meta) => {
+            persistTripSummaryRow(drive, meta);
+            const nextCount = (vehicleCounts.get(drive.vehicleId) || 0) + 1;
+            vehicleCounts.set(drive.vehicleId, nextCount);
+          }
+        });
+        for (const [vid, count] of vehicleCounts.entries()) {
+          upsertCounterStmt.run(vid, count + 1);
+        }
+        setMetadataValue('trip_summaries_schema_version', TRIP_SUMMARIES_SCHEMA_VERSION);
+        setMetadataValue('trip_summaries_waterline_seq', currentMaxSeq);
+        db.exec('COMMIT');
+        return {
+          fullRebuild: true,
+          incrementalWindows: 0,
+          telemetryRowsScanned: syncStats.telemetryRowsScanned - beforeRowsScanned
+        };
+      }
+
+      const rebuiltDirtySet = new Set(currentDirty);
+      for (const vid of currentDirty) {
+        syncStats.incrementalWindows += 1;
+        const overlappingOld = db.prepare(
+          'SELECT id, start_time, end_time FROM trip_summaries WHERE vehicle_id = ? ORDER BY start_time ASC, id ASC'
+        ).all(vid);
+        const computedEntries = buildDriveSummariesFromIterator(createFullSegmentationIterator(vid), {
+          defaultVehicleId: 'default',
+          getVehicleTankInfo
+        });
+        assignIdsAndReplaceWindow(vid, overlappingOld, computedEntries);
+        db.prepare('DELETE FROM trip_summary_dirty WHERE vehicle_id = ?').run(vid);
+      }
+
+      let windowsProcessed = currentDirty.length;
+      if (currentMaxSeq > currentWaterline) {
+        const deltaRows = db.prepare(
+          'SELECT vehicle_id, timestamp FROM telemetry WHERE ingest_seq > ? ORDER BY vehicle_id ASC, timestamp ASC'
+        ).all(currentWaterline);
+
+        const rawWindowsByVehicle = new Map();
+        for (const row of deltaRows) {
+          const ts = Number(row.timestamp);
+          if (!Number.isFinite(ts) || ts < 0) continue;
+          const vid = row.vehicle_id || 'default';
+          if (rebuiltDirtySet.has(vid)) continue;
+          let list = rawWindowsByVehicle.get(vid);
+          if (!list) {
+            list = [];
+            rawWindowsByVehicle.set(vid, list);
+          }
+          const last = list[list.length - 1];
+          if (!last || ts - last.end > DRIVE_GAP_MS) {
+            list.push({ start: ts, end: ts });
+          } else if (ts > last.end) {
+            last.end = ts;
+          }
+        }
+
+        const overlapQueryStmt = db.prepare(`
+          SELECT id, start_time, end_time
+          FROM trip_summaries
+          WHERE vehicle_id = ? AND end_time >= ? AND start_time <= ?
+          ORDER BY start_time ASC, id ASC
+        `);
+
+        for (const [vid, rawWindows] of rawWindowsByVehicle.entries()) {
+          // Expand each raw dirty window against existing persisted trip boundaries,
+          // repeating/merging if an expansion overlaps adjacent windows for the same car.
+          const expanded = rawWindows.map(win => {
+            let scanStart = win.start;
+            let scanEnd = win.end;
+            const touching = overlapQueryStmt.all(vid, scanStart - DRIVE_GAP_MS, scanEnd + DRIVE_GAP_MS);
+            for (const old of touching) {
+              if (old.start_time < scanStart) scanStart = old.start_time;
+              if (old.end_time > scanEnd) scanEnd = old.end_time;
+            }
+            return { scanStart, scanEnd };
+          }).sort((a, b) => a.scanStart - b.scanStart);
+
+          const mergedWindows = [];
+          for (const win of expanded) {
+            const prev = mergedWindows[mergedWindows.length - 1];
+            if (!prev || win.scanStart - prev.scanEnd > DRIVE_GAP_MS) {
+              mergedWindows.push({ ...win });
+            } else {
+              prev.scanEnd = Math.max(prev.scanEnd, win.scanEnd);
+            }
+          }
+
+          for (const win of mergedWindows) {
+            const overlappingOld = overlapQueryStmt.all(vid, win.scanStart - DRIVE_GAP_MS, win.scanEnd + DRIVE_GAP_MS);
+            let finalStart = win.scanStart;
+            let finalEnd = win.scanEnd;
+            for (const old of overlappingOld) {
+              if (old.start_time < finalStart) finalStart = old.start_time;
+              if (old.end_time > finalEnd) finalEnd = old.end_time;
+            }
+
+            const computedEntries = buildDriveSummariesFromIterator(
+              createWindowTelemetryIterator(vid, finalStart, finalEnd),
+              { defaultVehicleId: 'default', getVehicleTankInfo }
+            );
+            assignIdsAndReplaceWindow(vid, overlappingOld, computedEntries);
+            windowsProcessed += 1;
+            syncStats.incrementalWindows += 1;
+          }
+        }
+      }
+
+      setMetadataValue('trip_summaries_waterline_seq', currentMaxSeq);
+      db.exec('COMMIT');
+      return {
+        fullRebuild: false,
+        incrementalWindows: windowsProcessed,
+        telemetryRowsScanned: syncStats.telemetryRowsScanned - beforeRowsScanned
+      };
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      throw err;
+    }
+  }
+
+  function syncVehicleTankConfig(vehiclesList = []) {
+    const vehicleById = new Map();
+    for (const v of vehiclesList) {
+      if (v && v.id) vehicleById.set(v.id, v);
+    }
+
+    const rows = db.prepare(`
+      SELECT id, vehicle_id, start_time, end_time, label, summary_json,
+             legacy_distance_km, start_level, end_level, tank_litres, tank_capacity_source
+      FROM trip_summaries
+    `).all();
+
+    const toUpdate = [];
+    for (const row of rows) {
+      const expected = resolveVehicleTankInfo(vehicleById.get(row.vehicle_id) || null);
+      if (Number(row.tank_litres) !== expected.tankLitres || row.tank_capacity_source !== expected.tankCapacitySource) {
+        const drive = rowToDriveSummary(row);
+        const meta = {
+          legacyDistanceKm: Number(row.legacy_distance_km) || 0,
+          startLevel: row.start_level,
+          endLevel: row.end_level,
+          tankLitres: row.tank_litres,
+          tankCapacitySource: row.tank_capacity_source
+        };
+        toUpdate.push(applyTankInfoToDrive(drive, meta, expected));
+      }
+    }
+
+    if (toUpdate.length === 0) return 0;
+
+    const updateStmt = db.prepare(`
+      UPDATE trip_summaries
+      SET tank_litres = ?, tank_capacity_source = ?, summary_json = ?
+      WHERE id = ?
+    `);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const updated of toUpdate) {
+        updateStmt.run(
+          updated.meta.tankLitres,
+          updated.meta.tankCapacitySource,
+          JSON.stringify(updated.drive.summary),
+          String(updated.drive.id)
+        );
+      }
+      db.exec('COMMIT');
+      return toUpdate.length;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      throw err;
+    }
+  }
+
+  const checkSeqStmt = db.prepare('SELECT 1 FROM telemetry WHERE ingest_seq = ? LIMIT 1');
+
   return {
     db,
     rowToRecord,
     rowToSegmentationRecord,
     buildScopeClause,
     ensureIngestSequences,
+    syncTripSummaries,
+    syncVehicleTankConfig,
+    getTripSummarySyncStats() {
+      return { ...syncStats };
+    },
+    getTripSummaries(vehicleFilter = null) {
+      let where = '1 = 1';
+      let params = [];
+      if (typeof vehicleFilter === 'string') {
+        where = 'vehicle_id = ?';
+        params = [vehicleFilter];
+      } else if (Array.isArray(vehicleFilter)) {
+        if (vehicleFilter.length === 0) return [];
+        where = 'vehicle_id IN (' + vehicleFilter.map(() => '?').join(',') + ')';
+        params = vehicleFilter.slice();
+      }
+      const rows = db.prepare(`
+        SELECT id, vehicle_id, start_time, end_time, label, summary_json
+        FROM trip_summaries
+        WHERE ${where}
+        ORDER BY start_time ASC, id ASC
+      `).all(...params);
+      return rows.map(rowToDriveSummary);
+    },
+    getTripSummaryById(driveId) {
+      const targetId = String(driveId);
+      const direct = db.prepare(`
+        SELECT id, vehicle_id, start_time, end_time, label, summary_json
+        FROM trip_summaries
+        WHERE id = ?
+      `).get(targetId);
+      if (direct) {
+        return { drive: rowToDriveSummary(direct), resolvedFromAlias: false };
+      }
+      const alias = db.prepare('SELECT current_id FROM trip_summary_aliases WHERE old_id = ?').get(targetId);
+      if (!alias) return null;
+      const aliased = db.prepare(`
+        SELECT id, vehicle_id, start_time, end_time, label, summary_json
+        FROM trip_summaries
+        WHERE id = ?
+      `).get(alias.current_id);
+      if (!aliased) return null;
+      return { drive: rowToDriveSummary(aliased), resolvedFromAlias: true };
+    },
+    resolveDriveAlias(driveId) {
+      const targetId = String(driveId);
+      const direct = db.prepare('SELECT 1 FROM trip_summaries WHERE id = ?').get(targetId);
+      if (direct) return targetId;
+      const alias = db.prepare('SELECT current_id FROM trip_summary_aliases WHERE old_id = ?').get(targetId);
+      return alias ? alias.current_id : targetId;
+    },
     getMaxIngestSeq() {
       const row = db.prepare('SELECT MAX(ingest_seq) as maxSeq FROM telemetry').get();
       return Number(row?.maxSeq) || 0;
@@ -864,41 +1529,92 @@ function initSqliteStorage(sqlitePath) {
     },
     importLegacyJson(records) {
       if (!Array.isArray(records)) throw new Error('Legacy telemetry import expects an array');
-      const used = new Set();
-      let nextSequence = records.reduce((max, record) => {
-        const sequence = Number(record?.ingestSeq);
-        return Number.isSafeInteger(sequence) && sequence > max ? sequence : max;
-      }, 0);
-      const normalized = records.map((record, index) => {
-        if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error(`Record at index ${index} must be an object`);
-        const unsupported = Object.keys(record).filter(key => !SUPPORTED_RECORD_FIELDS.has(key));
-        if (unsupported.length) throw new Error(`Record at index ${index} has unsupported field(s): ${unsupported.join(', ')}`);
-        const timestamp = Number(record.timestamp);
-        if (!Number.isFinite(timestamp)) throw new Error(`Record at index ${index} has an invalid timestamp`);
-        let ingestSeq = Number(record.ingestSeq);
-        if (!Number.isSafeInteger(ingestSeq) || ingestSeq <= 0 || used.has(ingestSeq)) {
-          do { nextSequence += 1; } while (used.has(nextSequence));
-          ingestSeq = nextSequence;
+      let nextSequence = 0;
+      for (let index = 0; index < records.length; index++) {
+        const record = records[index];
+        validateRecordShape(record, index);
+        const sequence = Number(record.ingestSeq);
+        if (Number.isSafeInteger(sequence) && sequence > nextSequence) {
+          nextSequence = sequence;
         }
-        used.add(ingestSeq);
-        return {
-          ...record,
-          timestamp,
-          vehicleId: typeof record.vehicleId === 'string' && record.vehicleId ? record.vehicleId : 'default',
-          receivedAt: record.receivedAt ?? timestamp,
-          ingestSeq
-        };
-      });
+      }
 
       db.exec('BEGIN IMMEDIATE');
       try {
         const complete = db.prepare("SELECT 1 FROM storage_metadata WHERE key = 'legacy_json_import_complete'").get();
         const count = db.prepare('SELECT COUNT(*) AS count FROM telemetry').get().count;
         if (complete || count !== 0) throw new Error('Legacy JSON import requires an empty, uninitialized SQLite store');
-        for (const record of normalized) insertRecord(record);
+        let insertedCount = 0;
+        for (let index = 0; index < records.length; index++) {
+          const record = records[index];
+          const timestamp = Number(record.timestamp);
+          let ingestSeq = Number(record.ingestSeq);
+          if (!Number.isSafeInteger(ingestSeq) || ingestSeq <= 0 || checkSeqStmt.get(ingestSeq)) {
+            do { nextSequence += 1; } while (checkSeqStmt.get(nextSequence));
+            ingestSeq = nextSequence;
+          }
+          insertRecord({
+            ...record,
+            timestamp,
+            vehicleId: typeof record.vehicleId === 'string' && record.vehicleId ? record.vehicleId : 'default',
+            receivedAt: record.receivedAt ?? timestamp,
+            ingestSeq
+          });
+          insertedCount += 1;
+        }
         db.prepare("INSERT INTO storage_metadata(key, value) VALUES ('legacy_json_import_complete', '1')").run();
         db.exec('COMMIT');
-        return { insertedCount: normalized.length, records: normalized };
+        return { insertedCount };
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch (_) {}
+        throw err;
+      }
+    },
+    importLegacyJsonFile(jsonFilePath) {
+      let maxSequence = 0;
+      let sourceCount = 0;
+      forEachJsonArrayElement(jsonFilePath, (record, index) => {
+        validateRecordShape(record, index);
+        sourceCount += 1;
+        const sequence = Number(record.ingestSeq);
+        if (Number.isSafeInteger(sequence) && sequence > maxSequence) {
+          maxSequence = sequence;
+        }
+      });
+
+      let nextSequence = maxSequence;
+      let insertedCount = 0;
+      let minTimestamp = null;
+      let maxTimestamp = null;
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const complete = db.prepare("SELECT 1 FROM storage_metadata WHERE key = 'legacy_json_import_complete'").get();
+        const count = db.prepare('SELECT COUNT(*) AS count FROM telemetry').get().count;
+        if (complete || count !== 0) throw new Error('Legacy JSON import requires an empty, uninitialized SQLite store');
+
+        forEachJsonArrayElement(jsonFilePath, (record, index) => {
+          const timestamp = validateRecordShape(record, index);
+          let ingestSeq = Number(record.ingestSeq);
+          if (!Number.isSafeInteger(ingestSeq) || ingestSeq <= 0 || checkSeqStmt.get(ingestSeq)) {
+            do { nextSequence += 1; } while (checkSeqStmt.get(nextSequence));
+            ingestSeq = nextSequence;
+          }
+          insertRecord({
+            ...record,
+            timestamp,
+            vehicleId: typeof record.vehicleId === 'string' && record.vehicleId ? record.vehicleId : 'default',
+            receivedAt: record.receivedAt ?? timestamp,
+            ingestSeq
+          });
+          insertedCount += 1;
+          minTimestamp = minTimestamp === null ? timestamp : Math.min(minTimestamp, timestamp);
+          maxTimestamp = maxTimestamp === null ? timestamp : Math.max(maxTimestamp, timestamp);
+        });
+
+        db.prepare("INSERT INTO storage_metadata(key, value) VALUES ('legacy_json_import_complete', '1')").run();
+        db.exec('COMMIT');
+        return { sourceCount, insertedCount, minTimestamp, maxTimestamp };
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch (_) {}
         throw err;
@@ -1021,6 +1737,11 @@ function initSqliteStorage(sqlitePath) {
           db.prepare('UPDATE telemetry SET vehicle_id = ? WHERE vehicle_id = ?').run(
             operation.newVehicleId, operation.oldVehicleId
           );
+          db.prepare('DELETE FROM trip_summaries WHERE vehicle_id = ?').run(operation.oldVehicleId);
+          db.prepare('DELETE FROM trip_summary_aliases WHERE vehicle_id = ?').run(operation.oldVehicleId);
+          db.prepare('DELETE FROM trip_summary_counters WHERE vehicle_id = ?').run(operation.oldVehicleId);
+          db.prepare('DELETE FROM trip_summary_dirty WHERE vehicle_id = ?').run(operation.oldVehicleId);
+          db.prepare('INSERT OR REPLACE INTO trip_summary_dirty (vehicle_id, full_rebuild) VALUES (?, 1)').run(operation.newVehicleId);
         }
         db.prepare('INSERT INTO txn_applied (txn_id, applied_at) VALUES (?, ?)').run(txnId, Date.now());
         db.exec('COMMIT');
@@ -1033,8 +1754,20 @@ function initSqliteStorage(sqlitePath) {
       }
     },
     reassignVehicle(oldVehicleId, newVehicleId) {
-      const stmt = db.prepare('UPDATE telemetry SET vehicle_id = ? WHERE vehicle_id = ?');
-      return stmt.run(newVehicleId, oldVehicleId);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = db.prepare('UPDATE telemetry SET vehicle_id = ? WHERE vehicle_id = ?').run(newVehicleId, oldVehicleId);
+        db.prepare('DELETE FROM trip_summaries WHERE vehicle_id = ?').run(oldVehicleId);
+        db.prepare('DELETE FROM trip_summary_aliases WHERE vehicle_id = ?').run(oldVehicleId);
+        db.prepare('DELETE FROM trip_summary_counters WHERE vehicle_id = ?').run(oldVehicleId);
+        db.prepare('DELETE FROM trip_summary_dirty WHERE vehicle_id = ?').run(oldVehicleId);
+        db.prepare('INSERT OR REPLACE INTO trip_summary_dirty (vehicle_id, full_rebuild) VALUES (?, 1)').run(newVehicleId);
+        db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch (_) {}
+        throw err;
+      }
     },
     count() {
       const row = db.prepare('SELECT COUNT(*) as count FROM telemetry').get();

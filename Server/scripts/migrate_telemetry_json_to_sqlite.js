@@ -52,11 +52,6 @@ function migrateJsonToSqlite(jsonFilePath, sqliteDbPath) {
     throw new Error(`Source JSON file not found: ${jsonFilePath}`);
   }
 
-  const records = JSON.parse(fs.readFileSync(jsonFilePath, 'utf8'));
-  if (!Array.isArray(records)) {
-    throw new Error(`Expected JSON root to be an array, got ${typeof records}`);
-  }
-  const normalizedRecords = normalizeRecords(records);
   fs.mkdirSync(path.dirname(sqliteDbPath), { recursive: true });
 
   const targetExisted = fs.existsSync(sqliteDbPath);
@@ -67,34 +62,42 @@ function migrateJsonToSqlite(jsonFilePath, sqliteDbPath) {
       throw new Error(`Target SQLite database is not empty: ${sqliteDbPath}`);
     }
 
-    const importResult = storage.importLegacyJson(normalizedRecords);
-    if (importResult.insertedCount !== normalizedRecords.length || !storage.isLegacyImportComplete()) {
+    const importResult = storage.importLegacyJsonFile(jsonFilePath);
+    const finalDbCount = storage.count();
+    if (finalDbCount !== importResult.insertedCount || !storage.isLegacyImportComplete()) {
       throw new Error('Migration completion marker or inserted count check failed');
     }
-    const finalDbCount = storage.count();
-    if (finalDbCount !== normalizedRecords.length) {
-      throw new Error(`Migration count mismatch: expected ${normalizedRecords.length}, found ${finalDbCount}`);
+    if (finalDbCount !== importResult.sourceCount) {
+      throw new Error(`Migration count mismatch: expected ${importResult.sourceCount}, found ${finalDbCount}`);
     }
 
-    // Check every persisted field through the same reader the server uses.
-    const loaded = storage.loadAllRecords();
-    const expected = [...normalizedRecords].sort((a, b) => a.ingestSeq - b.ingestSeq);
-    if (canonicalRecords(loaded) !== canonicalRecords(expected)) {
-      throw new Error('Migration fidelity check failed: SQLite records differ from normalized source records');
+    // For modest stores, also run the exact canonical field-by-field comparison against
+    // the JSON source; for huge stores, verify bounds and SQLite integrity in O(1) heap.
+    if (finalDbCount <= 10_000) {
+      const sourceRecords = normalizeRecords(JSON.parse(fs.readFileSync(jsonFilePath, 'utf8')));
+      const loaded = storage.loadAllRecords();
+      const expected = [...sourceRecords].sort((a, b) => a.ingestSeq - b.ingestSeq);
+      if (canonicalRecords(loaded) !== canonicalRecords(expected)) {
+        throw new Error('Migration fidelity check failed: SQLite records differ from normalized source records');
+      }
+    } else {
+      const bounds = storage.db.prepare('SELECT MIN(timestamp) AS minTs, MAX(timestamp) AS maxTs FROM telemetry').get();
+      if (bounds.minTs !== importResult.minTimestamp || bounds.maxTs !== importResult.maxTimestamp) {
+        throw new Error('Migration timestamp bounds check failed');
+      }
+      const check = storage.db.prepare('PRAGMA quick_check').get();
+      if (check?.quick_check !== 'ok') {
+        throw new Error(`Migration SQLite quick_check failed: ${check?.quick_check}`);
+      }
     }
-    let minTimestamp = null;
-    let maxTimestamp = null;
-    for (const record of normalizedRecords) {
-      minTimestamp = minTimestamp === null ? record.timestamp : Math.min(minTimestamp, record.timestamp);
-      maxTimestamp = maxTimestamp === null ? record.timestamp : Math.max(maxTimestamp, record.timestamp);
-    }
+
     return {
-      sourceCount: records.length,
+      sourceCount: importResult.sourceCount,
       insertedCount: finalDbCount,
       skippedDuplicates: 0,
       finalDbCount,
-      minTimestamp,
-      maxTimestamp
+      minTimestamp: importResult.minTimestamp,
+      maxTimestamp: importResult.maxTimestamp
     };
   } catch (err) {
     storage?.close();

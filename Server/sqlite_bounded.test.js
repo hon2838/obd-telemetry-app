@@ -780,4 +780,175 @@ describe('Bounded SQLite Telemetry Engine', () => {
     expect(result.compactQueryStatus).toBe(200);
     expect(result.compactQueryBody).toEqual(result.overviewBody);
   });
+
+  test('Wave 4: persisted trip_summaries update incrementally, survive restarts, resolve aliases, and sync tankLitres', () => {
+    const baseTime = Date.now() - 12 * 3600_000;
+    const seedPhase = runServerProbe(tempDir, `
+      await fastify.inject({ method: 'POST', url: '/api/vehicles', headers: auth, payload: { vehicleId: 'car-a', name: 'Car A', tankLitres: 40 } });
+      await fastify.inject({ method: 'POST', url: '/api/vehicles', headers: auth, payload: { vehicleId: 'car-b', name: 'Car B', tankLitres: 50 } });
+
+      // Car A: two drives separated by 20 minutes
+      const batchA1 = [];
+      for (let i = 0; i < 6; i++) {
+        batchA1.push({ timestamp: ${baseTime} + 3600_000 + i * 10_000, vehicleId: 'car-a', eventId: 'a1-' + i, speed: 50, rpm: 2000, fuelLevel: 80 - i * 0.2, latitude: 3.1 + i * 0.001, longitude: 101.6, fuelSystemStatus: 2, estimatedFuelRateLph: 5.0 });
+      }
+      for (let i = 0; i < 6; i++) {
+        batchA1.push({ timestamp: ${baseTime} + 4800_000 + i * 10_000, vehicleId: 'car-a', eventId: 'a2-' + i, speed: 60, rpm: 2200, fuelLevel: 78 - i * 0.2, latitude: 3.2 + i * 0.001, longitude: 101.7, fuelSystemStatus: 2, estimatedFuelRateLph: 6.0 });
+      }
+      // Car B: ten drives earlier so total telemetry rows across unrelated drives/cars stay well above one window
+      const batchB = [];
+      for (let d = 0; d < 10; d++) {
+        for (let i = 0; i < 5; i++) {
+          batchB.push({ timestamp: ${baseTime} + d * 900_000 + i * 10_000, vehicleId: 'car-b', eventId: 'b-' + d + '-' + i, speed: 45, rpm: 1800 });
+        }
+      }
+      await fastify.inject({ method: 'POST', url: '/api/telemetry/batch', headers: auth, payload: batchA1 });
+      await fastify.inject({ method: 'POST', url: '/api/telemetry/batch', headers: auth, payload: batchB });
+
+      const initialStats = backend.sqliteStorage.getTripSummarySyncStats();
+      const drivesA = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=car-a', headers: auth })).json();
+
+      // 1. Live append to Car A drive 2 only scans that 1 window (NOT Car B's 50 rows or Car A drive 1's 6 rows)
+      const beforeAppend = backend.sqliteStorage.getTripSummarySyncStats();
+      await fastify.inject({
+        method: 'POST',
+        url: '/api/telemetry/batch',
+        headers: auth,
+        payload: [{ timestamp: ${baseTime} + 4860_000, vehicleId: 'car-a', eventId: 'a2-live', speed: 65, rpm: 2400, fuelLevel: 76.5 }]
+      });
+      const afterAppend = backend.sqliteStorage.getTripSummarySyncStats();
+
+      // 2. Duplicate replay performs 0 new inserts and 0 scans
+      const dupRes = await fastify.inject({
+        method: 'POST',
+        url: '/api/telemetry/batch',
+        headers: auth,
+        payload: [{ timestamp: ${baseTime} + 4860_000, vehicleId: 'car-a', eventId: 'a2-live', speed: 65, rpm: 2400, fuelLevel: 76.5 }]
+      });
+      const afterDup = backend.sqliteStorage.getTripSummarySyncStats();
+
+      // 3. Delayed older backfill creates a new monotonic ID without renumbering existing Car A drives
+      await fastify.inject({
+        method: 'POST',
+        url: '/api/telemetry/batch',
+        headers: auth,
+        payload: [
+          { timestamp: ${baseTime} + 100_000, vehicleId: 'car-a', eventId: 'a-old-0', speed: 40, rpm: 1700 },
+          { timestamp: ${baseTime} + 110_000, vehicleId: 'car-a', eventId: 'a-old-1', speed: 42, rpm: 1750 }
+        ]
+      });
+      const drivesAfterBackfill = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=car-a', headers: auth })).json();
+
+      // 4. Bridging the gap between car-a-1 and car-a-2 keeps earliest ID (car-a-1) and aliases car-a-2 -> car-a-1
+      const bridgePoints = [];
+      for (let t = 3700_000; t < 4800_000; t += 200_000) {
+        bridgePoints.push({ timestamp: ${baseTime} + t, vehicleId: 'car-a', eventId: 'bridge-' + t, speed: 50, rpm: 2000 });
+      }
+      await fastify.inject({ method: 'POST', url: '/api/telemetry/batch', headers: auth, payload: bridgePoints });
+      const drivesAfterMerge = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=car-a', headers: auth })).json();
+      const directMerged = await fastify.inject({ method: 'GET', url: '/api/drives/car-a-2', headers: auth });
+      const exportAliased = await fastify.inject({ method: 'GET', url: '/api/drives/car-a-2/export/csv', headers: auth });
+
+      // 5. Updating tankLitres updates persisted legacyTankEstimate without scanning telemetry rows
+      const beforeTankSync = backend.sqliteStorage.getTripSummarySyncStats();
+      await fastify.inject({ method: 'PUT', url: '/api/vehicles/car-a', headers: auth, payload: { tankLitres: 80 } });
+      const afterTankDrive = (await fastify.inject({ method: 'GET', url: '/api/drives/car-a-1', headers: auth })).json();
+      const afterTankSync = backend.sqliteStorage.getTripSummarySyncStats();
+
+      // 6. Unauthorized scoped user gets 403 on GET /api/drives/:id and 200 on own vehicle drive
+      const h = backend.hashPassword('DriverBPass123!');
+      backend.usersStore.push({
+        id: 'usr-driver-b',
+        username: 'driver-b',
+        role: 'user',
+        passwordSalt: h.salt,
+        passwordHash: h.hash,
+        vehicles: ['car-b'],
+        mustChangePassword: false,
+        createdAt: Date.now()
+      });
+      const loginB = await fastify.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'driver-b', password: 'DriverBPass123!' }
+      });
+      const cookieB = String(loginB.headers['set-cookie']).split(';')[0];
+      const allowedDriveRes = await fastify.inject({
+        method: 'GET',
+        url: '/api/drives/car-b-1',
+        headers: { Cookie: cookieB }
+      });
+      const forbiddenDriveRes = await fastify.inject({
+        method: 'GET',
+        url: '/api/drives/car-a-1',
+        headers: { Cookie: cookieB }
+      });
+
+      process.stdout.write(JSON.stringify({
+        initialIds: drivesA.map(d => d.id),
+        appendDeltaRows: afterAppend.telemetryRowsScanned - beforeAppend.telemetryRowsScanned,
+        dupStatus: dupRes.statusCode,
+        dupAccepted: dupRes.json().acceptedIds,
+        dupDeltaRows: afterDup.telemetryRowsScanned - afterAppend.telemetryRowsScanned,
+        backfillIds: drivesAfterBackfill.map(d => d.id),
+        mergedIds: drivesAfterMerge.map(d => d.id),
+        aliasStatus: directMerged.statusCode,
+        aliasResolvedId: directMerged.json().id,
+        exportAliasStatus: exportAliased.statusCode,
+        tankLitresUpdated: afterTankDrive.summary.legacyTankEstimate.tankLitres,
+        tankScanDelta: afterTankSync.telemetryRowsScanned - beforeTankSync.telemetryRowsScanned,
+        loginBStatus: loginB.statusCode,
+        allowedStatus: allowedDriveRes.statusCode,
+        forbiddenStatus: forbiddenDriveRes.statusCode
+      }));
+    `);
+
+    expect(seedPhase.initialIds).toEqual(['car-a-2', 'car-a-1']);
+    expect(seedPhase.appendDeltaRows).toBe(7); // only car-a-2 (6 + 1 rows), NOT car-b (50) or car-a-1 (6)
+    expect(seedPhase.dupStatus).toBe(201);
+    expect(seedPhase.dupAccepted).toEqual([]);
+    expect(seedPhase.dupDeltaRows).toBe(0);
+    // Older backfilled trip becomes car-a-3; car-a-1 and car-a-2 never renumbered
+    expect(seedPhase.backfillIds).toEqual(['car-a-2', 'car-a-1', 'car-a-3']);
+    // Bridging car-a-1 & car-a-2 keeps car-a-1 + car-a-3, resolving car-a-2 -> car-a-1
+    expect(seedPhase.mergedIds).toEqual(['car-a-1', 'car-a-3']);
+    expect(seedPhase.aliasStatus).toBe(200);
+    expect(seedPhase.aliasResolvedId).toBe('car-a-1');
+    expect(seedPhase.exportAliasStatus).toBe(200);
+    expect(seedPhase.tankLitresUpdated).toBe(80);
+    expect(seedPhase.tankScanDelta).toBe(0);
+    expect(seedPhase.loginBStatus).toBe(200);
+    expect(seedPhase.allowedStatus).toBe(200);
+    expect(seedPhase.forbiddenStatus).toBe(403);
+
+    // 7. Full process restart reads persisted summaries with 0 fullRebuilds and 0 telemetryRowsScanned
+    const restartPhase = runServerProbe(tempDir, `
+      const stats = backend.sqliteStorage.getTripSummarySyncStats();
+      const drivesA = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=car-a', headers: auth })).json();
+      const overviewA = (await fastify.inject({ method: 'GET', url: '/api/drives/overview?vehicle=car-a', headers: auth })).json();
+      // Delete car-b and reassign its telemetry to default; default rebuilds accurately and car-b summaries are cleaned up
+      const delRes = await fastify.inject({ method: 'DELETE', url: '/api/vehicles/car-b?reassign=default', headers: auth });
+      const drivesDefault = (await fastify.inject({ method: 'GET', url: '/api/drives?vehicle=default', headers: auth })).json();
+      const staleCarB = await fastify.inject({ method: 'GET', url: '/api/drives/car-b-1', headers: auth });
+      process.stdout.write(JSON.stringify({
+        stats,
+        drivesAIds: drivesA.map(d => d.id),
+        overviewLastId: overviewA.lastTrip?.id,
+        delStatus: delRes.statusCode,
+        defaultDriveCount: drivesDefault.length,
+        staleCarBStatus: staleCarB.statusCode
+      }));
+    `);
+
+    expect(restartPhase.stats).toEqual({
+      fullRebuilds: 0,
+      incrementalWindows: 0,
+      telemetryRowsScanned: 0
+    });
+    expect(restartPhase.drivesAIds).toEqual(['car-a-1', 'car-a-3']);
+    expect(restartPhase.overviewLastId).toBe('car-a-1');
+    expect(restartPhase.delStatus).toBe(200);
+    expect(restartPhase.defaultDriveCount).toBe(10);
+    expect(restartPhase.staleCarBStatus).toBe(404);
+  });
 });

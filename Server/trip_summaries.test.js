@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obd-trip-summaries-'));
 process.env.OBD_DATA_DIR = dir;
+process.env.OBD_STORAGE_ENGINE = 'json';
 process.env.OBD_API_KEY = 't'.repeat(64);
 const { fastify, segmentDrives, telemetryDataStore, vehiclesStore } = require('./server');
 const headers = { 'x-api-key': process.env.OBD_API_KEY };

@@ -9,6 +9,7 @@ const TEST_API_KEY = 'x'.repeat(64);
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'obd-test-transaction-'));
 process.env.OBD_API_KEY = TEST_API_KEY;
 process.env.OBD_DATA_DIR = TEST_DATA_DIR;
+process.env.OBD_STORAGE_ENGINE = 'json';
 process.env.OBD_INITIAL_ADMIN_PASSWORD = 'TransactionTestPass123!';
 process.env.NODE_ENV = 'test';
 
@@ -43,6 +44,7 @@ function restartProbe(dataDir) {
   const probe = `
     process.env.OBD_API_KEY = ${JSON.stringify(TEST_API_KEY)};
     process.env.OBD_DATA_DIR = ${JSON.stringify(dataDir)};
+    process.env.OBD_STORAGE_ENGINE = 'json';
     process.env.OBD_INITIAL_ADMIN_PASSWORD = 'TransactionTestPass123!';
     process.env.NODE_ENV = 'test';
     const backend = require(${JSON.stringify(SERVER_FILE)});
@@ -498,6 +500,7 @@ test('a PREPARED journal with no commit rolls back on startup', async () => {
     const probe = `
       process.env.OBD_API_KEY = ${JSON.stringify(TEST_API_KEY)};
       process.env.OBD_DATA_DIR = ${JSON.stringify(dir)};
+      process.env.OBD_STORAGE_ENGINE = 'json';
       process.env.OBD_INITIAL_ADMIN_PASSWORD = 'TransactionTestPass123!';
       process.env.NODE_ENV = 'test';
       require(${JSON.stringify(SERVER_FILE)});
@@ -523,6 +526,7 @@ test('a corrupt journal fails closed instead of serving half-committed data', as
     const probe = `
       process.env.OBD_API_KEY = ${JSON.stringify(TEST_API_KEY)};
       process.env.OBD_DATA_DIR = ${JSON.stringify(dir)};
+      process.env.OBD_STORAGE_ENGINE = 'json';
       process.env.OBD_INITIAL_ADMIN_PASSWORD = 'TransactionTestPass123!';
       process.env.NODE_ENV = 'test';
       require(${JSON.stringify(SERVER_FILE)});

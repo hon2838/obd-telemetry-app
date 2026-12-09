@@ -7,6 +7,7 @@ const TEST_API_KEY = 'o'.repeat(64);
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'obd-test-optimization-'));
 process.env.OBD_API_KEY = TEST_API_KEY;
 process.env.OBD_DATA_DIR = TEST_DATA_DIR;
+process.env.OBD_STORAGE_ENGINE = 'json';
 process.env.OBD_INITIAL_ADMIN_PASSWORD = 'InitialAdminPass123!';
 
 let backend;
@@ -189,6 +190,7 @@ test('persisted ingest sequences survive a server module restart', async () => {
   const probe = `
     process.env.OBD_API_KEY = ${JSON.stringify(TEST_API_KEY)};
     process.env.OBD_DATA_DIR = ${JSON.stringify(TEST_DATA_DIR)};
+    process.env.OBD_STORAGE_ENGINE = 'json';
     process.env.NODE_ENV = 'test';
     const { telemetryDataStore } = require(${JSON.stringify(path.join(__dirname, 'server.js'))});
     const sequences = telemetryDataStore.map(record => record.ingestSeq);

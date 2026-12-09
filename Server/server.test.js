@@ -4,6 +4,7 @@ const fs = require('fs');
 
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'obd-test-server-'));
 process.env.OBD_DATA_DIR = TEST_DATA_DIR;
+process.env.OBD_STORAGE_ENGINE = 'json';
 const TEST_API_KEY = 'a'.repeat(64);
 process.env.OBD_API_KEY = TEST_API_KEY;
 

@@ -28,6 +28,12 @@ const authRoutes = require('./routes/auth')
 const exportRoutes = require('./routes/export')
 const { initSqliteStorage } = require('./sqlite_storage')
 const { calculateTripMetrics, knownSpeed, knownGpsSpeed, validGps, MAX_INTERVAL_MS, createTripMetricsAccumulator } = require('./trip_calculations')
+const {
+  getRecordSpeed,
+  getHaversineDistance,
+  resolveVehicleTankInfo,
+  buildLegacyTankSummary
+} = require('./trip_summary_builder')
 
 // Read the expected API key from the environment at module load.
 // We deliberately do NOT provide a default: shipping a literal
@@ -61,7 +67,7 @@ function constantTimeEquals(a, b) {
 const DB_DIR = process.env.OBD_DATA_DIR || path.join(__dirname, 'data')
 const DB_PATH = path.join(DB_DIR, 'telemetry.json')
 const SQLITE_DB_PATH = path.join(DB_DIR, 'telemetry.sqlite')
-const STORAGE_ENGINE = (process.env.OBD_STORAGE_ENGINE || 'json').toLowerCase()
+const STORAGE_ENGINE = (process.env.OBD_STORAGE_ENGINE || 'sqlite').toLowerCase()
 if (STORAGE_ENGINE !== 'json' && STORAGE_ENGINE !== 'sqlite') {
   throw new Error(`Unsupported OBD_STORAGE_ENGINE "${STORAGE_ENGINE}"; expected "json" or "sqlite"`)
 }
@@ -420,38 +426,15 @@ if (sqliteStorage) {
     const legacyJsonExists = fs.existsSync(DB_PATH)
     if (!sqliteStorage.isLegacyImportComplete()) {
       if (!sqliteDatabaseAlreadyExisted) {
-        // The row import and marker are one SQLite transaction, so a crash
-        // cannot leave a newly-created empty DB that looks like a completed
-        // migration on the next boot.
-        const legacy = legacyJsonExists ? JSON.parse(fs.readFileSync(DB_PATH, 'utf8')) : []
-        if (!Array.isArray(legacy)) {
-          throw new Error('Legacy JSON telemetry store is not an array')
+        // Stream the legacy array directly into one SQLite transaction (and
+        // completion marker) so even large telemetry.json migrations stay
+        // bounded in heap memory and remain crash-safe.
+        if (legacyJsonExists && typeof sqliteStorage.importLegacyJsonFile === 'function') {
+          sqliteStorage.importLegacyJsonFile(DB_PATH)
+        } else {
+          const legacy = legacyJsonExists ? JSON.parse(fs.readFileSync(DB_PATH, 'utf8')) : []
+          sqliteStorage.importLegacyJson(legacy)
         }
-        for (let index = 0; index < legacy.length; index++) {
-          const record = legacy[index]
-          if (!record || typeof record !== 'object' || !Number.isFinite(Number(record.timestamp))) {
-            throw new Error(`Legacy JSON telemetry row ${index} has an invalid timestamp or record shape`)
-          }
-        }
-        // Give legacy rows without a usable sequence a durable SQLite
-        // sequence before the import is committed. Keep valid unique values.
-        const assignedSequences = new Set()
-        let maxSequence = 0
-        for (const record of legacy) {
-          if (Number.isSafeInteger(record?.ingestSeq) && record.ingestSeq > 0) {
-            maxSequence = Math.max(maxSequence, record.ingestSeq)
-          }
-        }
-        for (const record of legacy) {
-          if (!Number.isSafeInteger(record?.ingestSeq) || record.ingestSeq <= 0 || assignedSequences.has(record.ingestSeq)) {
-            if (!Number.isSafeInteger(maxSequence + 1)) {
-              throw new Error('Cannot assign a durable ingest sequence beyond the safe integer range')
-            }
-            record.ingestSeq = ++maxSequence
-          }
-          assignedSequences.add(record.ingestSeq)
-        }
-        sqliteStorage.importLegacyJson(legacy)
       } else if (sqliteStorage.count() === 0 && legacyJsonExists) {
         throw new Error('SQLite is empty while legacy JSON exists and no completed-import marker is present; refusing to guess which store is authoritative')
       } else {
@@ -766,6 +749,34 @@ function syncTelemetryEventKeySet() {
 }
 syncTelemetryEventKeySet()
 
+const getVehicleTankInfo = (vehicleId) => {
+  const vehicle = vehiclesStore.find(v => v.id === vehicleId)
+  return resolveVehicleTankInfo(vehicle)
+}
+let lastTankConfigFingerprint = null
+function computeTankConfigFingerprint() {
+  return vehiclesStore
+    .map(v => `${v.id}:${Number(v.tankLitres) > 0 ? Number(v.tankLitres) : ''}`)
+    .sort()
+    .join('|')
+}
+function ensureTripSummariesReady() {
+  if (!sqliteStorage) return
+  if (typeof sqliteStorage.syncTripSummaries === 'function') {
+    sqliteStorage.syncTripSummaries(getVehicleTankInfo)
+  }
+  if (typeof sqliteStorage.syncVehicleTankConfig === 'function') {
+    const fingerprint = computeTankConfigFingerprint()
+    if (fingerprint !== lastTankConfigFingerprint) {
+      sqliteStorage.syncVehicleTankConfig(vehiclesStore)
+      lastTankConfigFingerprint = fingerprint
+    }
+  }
+}
+if (sqliteStorage) {
+  ensureTripSummariesReady()
+}
+
 let telemetryRevision = 0
 let vehicleRevision = 0
 let telemetrySequenceIndexValid = sqliteStorage ? true : telemetryDataStore.every((record, index, records) => {
@@ -791,6 +802,7 @@ function invalidateAnalyticsCaches({ telemetry = false, vehicles = false, vehicl
     latestCaptureCache.clear()
     tripSummaryCache.clear()
     allDriveBoundsCache = null
+    ensureTripSummariesReady()
     return
   }
   if (!telemetry) return
@@ -1495,26 +1507,6 @@ const saveMaintenance = () => persist(MAINT_PATH, maintenanceStore);
 // === Module Helpers & Business Logic ===
 const { parseDtcCodes, getDtcInfo } = dtcRoutes;
 
-function getRecordSpeed(record) {
-  return knownSpeed(record) ?? 0;
-}
-
-
-// Haversine formula to calculate distance in km between two GPS coordinates
-function getHaversineDistance(lat1, lon1, lat2, lon2) {
-  if (lat1 === 0 && lon1 === 0 && lat2 === 0 && lon2 === 0) return 0;
-  if (lat1 === lat2 && lon1 === lon2) return 0;
-  const R = 6371; // Earth's radius in km
-  const dLat = (lat2 - lat1) * Math.PI / 180;
-  const dLon = (lon2 - lon1) * Math.PI / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-    Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
 // Internal function to segment telemetry data into drive objects with summary stats
 // Split one chronologically-sorted record list into raw drive
 // segments using a 5-minute inactivity gap. Returns segments
@@ -1681,6 +1673,10 @@ function summarizeDriveSegment(drive) {
 }
 
 function segmentDrives(vehicleFilter = null) {
+  if (sqliteStorage && typeof sqliteStorage.getTripSummaries === 'function') {
+    ensureTripSummariesReady();
+    return sqliteStorage.getTripSummaries(vehicleFilter);
+  }
   if (sqliteStorage && typeof sqliteStorage.iterateRecordsForSegmentation === 'function') {
     const GAP_THRESHOLD_MS = 5 * 60 * 1000;
     const summarizedDrives = [];
@@ -2076,6 +2072,10 @@ fastify.register(cors, {
 // Shared by authorization and export handlers so drive segmentation is not
 // performed twice for one export request.
 const getDriveBounds = (driveId) => {
+  if (sqliteStorage && typeof sqliteStorage.getTripSummaryById === 'function') {
+    ensureTripSummariesReady()
+    return sqliteStorage.getTripSummaryById(String(driveId))?.drive || null
+  }
   const hasTelemetry = sqliteStorage ? (sqliteStorage.count() > 0) : (telemetryDataStore.length > 0)
   if (!hasTelemetry) return null
   if (!allDriveBoundsCache) allDriveBoundsCache = segmentDrives()
@@ -2316,6 +2316,9 @@ fastify.post('/api/telemetry/batch', {
         }
       }
       nextIngestSeq += accepted.length;
+      if (sqliteStorage && accepted.length > 0) {
+        ensureTripSummariesReady();
+      }
       const affectedVehicles = new Set(accepted.map(record => record.vehicleId || DEFAULT_VEHICLE_ID));
       for (const vehicleId of affectedVehicles) {
         invalidateAnalyticsCaches({ telemetry: true, vehicleId });
@@ -2484,6 +2487,16 @@ async function handleDrivesOverview(request, reply) {
 
 // Compact bounded Overview endpoint returning today's totals, last trip, and recent trips.
 fastify.get('/api/drives/overview', handleDrivesOverview)
+
+// Direct single-drive lookup (resolves persisted summaries and merged ID aliases in SQLite mode).
+fastify.get('/api/drives/:id', async (request, reply) => {
+  const drive = getDriveBounds(request.params.id)
+  if (!drive) return reply.status(404).send({ error: 'Drive session not found' })
+  if (!canAccessVehicle(request.auth, drive.vehicleId || DEFAULT_VEHICLE_ID)) {
+    return reply.status(403).send({ error: 'Vehicle access denied' })
+  }
+  return reply.send(drive)
+})
 
 // Endpoint to detect and segment drives (returns full JSON array by default for Android compatibility,
 // compact overview envelope when ?compact=overview, or bounded page when ?page/?pageSize/?paginated=1).

@@ -600,7 +600,10 @@ export default function OverviewPage() {
                     return (
                       <tr key={d.id} style={{ borderBottom: '1px solid var(--border)' }}>
                         <td style={{ padding: '0.65rem 0.35rem', color: 'var(--text-primary)', fontWeight: 500 }}>
-                          <Link href="/trips" style={{ color: 'var(--accent-cyan)', textDecoration: 'none' }}>
+                          <Link
+                            href={`/trips?driveId=${encodeURIComponent(String(d.id))}`}
+                            style={{ color: 'var(--accent-cyan)', textDecoration: 'none' }}
+                          >
                             {timeStr}
                           </Link>
                         </td>

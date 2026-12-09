@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Head from 'next/head';
-import { apiFetch, isAbortError } from '../api';
+import { useRouter } from 'next/router';
+import { API_HOST, apiFetch, isAbortError } from '../api';
 import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { useVehicle } from '../context/VehicleContext';
 import {
@@ -133,7 +134,8 @@ interface ServerTrendEntry {
 }
 
 export default function TripsDashboard() {
-  const { activeVehicleId, isLoading: vehiclesLoading, buildUrl } = useVehicle();
+  const router = useRouter();
+  const { vehicles, activeVehicleId, isLoading: vehiclesLoading, selectVehicle, buildUrl } = useVehicle();
   const [drives, setDrives] = useState<DriveSession[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardData>({
     best_efficiency: [],
@@ -174,6 +176,12 @@ export default function TripsDashboard() {
   const [signalsViewMode, setSignalsViewMode] = useState<'chart' | 'table'>('chart');
   const driveAbortRef = useRef<AbortController | null>(null);
   const selectedDriveIdRef = useRef<string | number | null>(null);
+  const [deepLinkNotice, setDeepLinkNotice] = useState<string | null>(null);
+  const handledDeepLinkRef = useRef<string | null>(null);
+  const pendingDeepLinkDriveRef = useRef<DriveSession | null>(null);
+  const deepLinkAbortRef = useRef<AbortController | null>(null);
+  const drivesSnapshotRef = useRef<DriveSession[]>([]);
+  drivesSnapshotRef.current = drives;
 
   const activeVehicleIdRef = useRef(activeVehicleId);
   activeVehicleIdRef.current = activeVehicleId;
@@ -223,8 +231,90 @@ export default function TripsDashboard() {
   useEffect(() => {
     return () => {
       driveAbortRef.current?.abort();
+      deepLinkAbortRef.current?.abort();
     };
   }, []);
+
+  // Resolve ?driveId=<id> deep links (e.g., from Overview Recent Journeys or bookmarked URLs)
+  useEffect(() => {
+    if (!router.isReady) return;
+    const rawDriveId = router.query.driveId;
+    const requestedDriveId = typeof rawDriveId === 'string' ? rawDriveId.trim() : '';
+    if (!requestedDriveId) {
+      deepLinkAbortRef.current?.abort();
+      handledDeepLinkRef.current = null;
+      pendingDeepLinkDriveRef.current = null;
+      setDeepLinkNotice(null);
+      return;
+    }
+    if (vehiclesLoading) return;
+    if (handledDeepLinkRef.current === requestedDriveId) return;
+
+    const pendingDrive = pendingDeepLinkDriveRef.current;
+    if (pendingDrive && (!pendingDrive.vehicleId || pendingDrive.vehicleId === activeVehicleId || activeVehicleId === 'all')) {
+      pendingDeepLinkDriveRef.current = null;
+      handledDeepLinkRef.current = requestedDriveId;
+      setDeepLinkNotice(null);
+      handleDriveClick(pendingDrive);
+      return;
+    }
+
+    deepLinkAbortRef.current?.abort();
+    const controller = new AbortController();
+    deepLinkAbortRef.current = controller;
+
+    (async () => {
+      try {
+        const res = await apiFetch(`${API_HOST}/api/drives/${encodeURIComponent(requestedDriveId)}`, {
+          signal: controller.signal
+        });
+        if (controller.signal.aborted) return;
+        if (res.ok) {
+          const drive: DriveSession = await res.json();
+          if (controller.signal.aborted) return;
+          if (
+            activeVehicleId !== 'all' &&
+            drive?.vehicleId &&
+            drive.vehicleId !== activeVehicleId &&
+            vehicles.some(v => v.id === drive.vehicleId)
+          ) {
+            pendingDeepLinkDriveRef.current = drive;
+            selectVehicle(drive.vehicleId);
+            return;
+          }
+          handledDeepLinkRef.current = requestedDriveId;
+          setDeepLinkNotice(null);
+          handleDriveClick(drive);
+          return;
+        }
+        const fallback = drivesSnapshotRef.current.find(d => String(d.id) === requestedDriveId);
+        if (fallback) {
+          handledDeepLinkRef.current = requestedDriveId;
+          setDeepLinkNotice(null);
+          handleDriveClick(fallback);
+          return;
+        }
+        if (res.status === 404 || res.status === 403) {
+          handledDeepLinkRef.current = requestedDriveId;
+          setDeepLinkNotice(
+            res.status === 403
+              ? 'You do not have access to the requested trip.'
+              : `Requested trip "${requestedDriveId}" could not be found.`
+          );
+          return;
+        }
+        throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) return;
+        handledDeepLinkRef.current = requestedDriveId;
+        setDeepLinkNotice(err instanceof Error ? err.message : 'Unable to open requested trip.');
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [router.isReady, router.query.driveId, vehiclesLoading, activeVehicleId, vehicles]);
 
   const handleDriveClick = (drive: DriveSession) => {
     driveAbortRef.current?.abort();
@@ -593,6 +683,40 @@ export default function TripsDashboard() {
         title="Trips & Journeys"
         subtitle="Recorded drive intervals, distance coverage, fuel estimates, and route tracking."
       />
+
+      {deepLinkNotice && (
+        <div
+          role="alert"
+          style={{
+            padding: '0.75rem 1rem',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--accent-amber-bg)',
+            border: '1px solid var(--accent-amber)',
+            color: 'var(--accent-amber)',
+            fontSize: '0.85rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+            flexWrap: 'wrap'
+          }}
+        >
+          <span>{deepLinkNotice}</span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setDeepLinkNotice(null);
+              if (router.query.driveId !== undefined) {
+                void router.replace('/trips', undefined, { shallow: true });
+              }
+            }}
+            style={{ padding: '0.28rem 0.65rem', fontSize: '0.78rem' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Journey History First (Mobile & Desktop) */}
       <section className="glass-panel trips-history-section" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }} aria-label="Trip history">
@@ -1118,6 +1242,9 @@ export default function TripsDashboard() {
           setDetailLoading(false);
           setDetailError(false);
           setSignalsViewMode('chart');
+          if (router.query.driveId !== undefined) {
+            void router.replace('/trips', undefined, { shallow: true });
+          }
         }}
         title={selectedDrive ? `Trip Details - Drive #${selectedDrive.id}` : ''}
         description={selectedDrive ? new Date(selectedDrive.startTime).toLocaleString() : undefined}

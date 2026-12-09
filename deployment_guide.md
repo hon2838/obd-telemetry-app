@@ -17,7 +17,7 @@ Copy `.env.example` to `.env` on the workstation and production host. Keep `.env
 
 ```env
 OBD_API_KEY=<at-least-32-random-characters>
-OBD_STORAGE_ENGINE=json
+OBD_STORAGE_ENGINE=sqlite
 OBD_INITIAL_ADMIN_PASSWORD=
 OBD_TRUST_PROXY=false
 NEXT_PUBLIC_API_URL=https://obd-api.example.com
@@ -144,21 +144,12 @@ docker run --rm \
 
 Keep the backup and the release images until the new containers have passed health, authentication, pairing, ingestion, dashboard, and offline catch-up checks.
 
-### Optional SQLite telemetry rollout
+### SQLite telemetry storage (default)
 
-SQLite removes the full `telemetry.json` rewrite from each ingest. It remains
-opt-in for existing installations. Stop the API and take the volume backup
-above before changing `OBD_STORAGE_ENGINE` from `json` to `sqlite`. On its
-first SQLite startup, the server imports `telemetry.json` into
-`telemetry.sqlite` as one transaction and marks the import complete. It refuses
-to start if an existing database is incompatible or its import state is
-ambiguous; investigate the data directory rather than deleting either store.
+SQLite (`OBD_STORAGE_ENGINE=sqlite`, now the default in `docker-compose.yml` and `.env.example`) removes the full `telemetry.json` rewrite from each ingest and persists trip summaries in `telemetry.sqlite`.
 
-After startup, compare the `telemetry_records` value from `/healthz` with the
-pre-migration count and check history, a recent snapshot, and an Android
-offline catch-up. The JSON file is retained as a rollback source, but becomes
-stale once SQLite accepts new telemetry. To return to JSON after that point,
-stop the API and export the SQLite database with
+Before upgrading an existing `json` installation, stop the API and take the volume backup above. On its first SQLite startup, the server streams any existing `telemetry.json` into `telemetry.sqlite` as a single transaction and marks the import complete. It refuses to start if an existing SQLite database is incompatible or its import state is ambiguous; investigate the data directory rather than deleting either store.
+
+Existing installations can still opt out explicitly by setting `OBD_STORAGE_ENGINE=json`. After a validated SQLite startup, compare the `telemetry_records` value from `/healthz` with the pre-migration count and check history, a recent snapshot, and an Android offline catch-up. The JSON file is retained as a pre-migration snapshot, but becomes stale once SQLite accepts new telemetry. To return to JSON after that point, stop the API and export the SQLite database with
 `node Server/scripts/export_sqlite_to_json.js <path-to-telemetry.sqlite> <path-to-telemetry.json>`
-before setting `OBD_STORAGE_ENGINE=json`. Keep the volume backup until this
-validation is complete.
+before setting `OBD_STORAGE_ENGINE=json`. Keep the volume backup until this validation is complete.
